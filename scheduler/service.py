@@ -50,6 +50,21 @@ CLOSED_COMPLETED = "completed"
 CLOSED_EXPIRED = "expired"
 CLOSED_RELEASED = "released"
 
+# Maintenance work orders
+ORDER_WAITING = "waiting"
+ORDER_STARTED = "started"
+ORDER_COMPLETED = "completed"
+ORDER_CANCELLED = "cancelled"
+
+ROUND_ACTIVE = "active"
+ROUND_QUALIFIED = "qualified"
+ROUND_FAILED = "failed"
+ROUND_SUPERSEDED = "superseded"
+
+TRIAL_QUALIFIED = "qualified"
+TRIAL_FAILED = "failed"
+TRIAL_OUTCOMES = (TRIAL_QUALIFIED, TRIAL_FAILED)
+
 
 class ApiError(Exception):
     """A domain error rendered as a JSON HTTP response."""
@@ -651,7 +666,6 @@ class Scheduler:
             self._mark_missed_locked(conn, now_us)
             self._sync_station(conn, station_id, zone, now_us)
 
-            response: dict[str, Any] = {"claim": None, "observed_at": iso_utc(now)}
             # The station's device runs one self-check at a time: while any
             # lease of this station is still valid, no new claim is handed out.
             busy = conn.execute(
@@ -659,7 +673,18 @@ class Scheduler:
                 " WHERE t.station_id = ? AND a.closed = ? AND a.lease_until_us > ? LIMIT 1",
                 (station_id, CLOSED_OPEN, now_us),
             ).fetchone()
-            if busy is None:
+            # Maintenance work orders suppress *new* routine claims.  Existing
+            # valid leases stay untouched: they can still be reported, released
+            # or expire normally.  The gate is evaluated inside the same
+            # BEGIN IMMEDIATE transaction as the grant, so a claim and a work
+            # order submission can never interleave.
+            blocked_by = self._dispatch_block_locked(conn, station_id)
+            response: dict[str, Any] = {
+                "claim": None,
+                "observed_at": iso_utc(now),
+                "dispatch_hold": blocked_by,
+            }
+            if busy is None and blocked_by is None:
                 candidate = conn.execute(
                     "SELECT t.* FROM tasks t WHERE t.station_id = ?"
                     " AND t.state IN (?, ?)"
@@ -943,3 +968,636 @@ class Scheduler:
             iso_utc(from_us(row["completed_us"])) if row["completed_us"] else None
         )
         return entry
+
+    # ------------------------------------------------------------------
+    # Maintenance work orders
+    # ------------------------------------------------------------------
+    #
+    # Lifecycle
+    # ---------
+    # waiting -> started -> completed
+    #     \-> cancelled (waiting only)
+    #
+    # * Submitting an order for a station set immediately stops *new* routine
+    #   claims on those stations.  Leases that were already valid keep working
+    #   and reserve the station for their whole lease (as the single-device
+    #   rule always did).
+    # * start requires every station to be free: no valid routine lease and no
+    #   earlier order (submitted earlier, not cancelled) still holding it.
+    #   All checks and the transition run in one BEGIN IMMEDIATE transaction,
+    #   so the whole group is granted atomically or the order keeps waiting.
+    # * After start each station is handed back only by a qualified trial-run
+    #   round.  While an active order still holds a station, routine claims stay
+    #   suppressed; once the last one is handed back it is released.
+
+    def _dispatch_block_locked(self, conn, station_id: str) -> Optional[dict]:
+        """Return the active work order suppressing routine dispatch, if any."""
+
+        row = conn.execute(
+            "SELECT w.order_seq, w.work_order_id, w.status, s.returned_us"
+            " FROM work_order_stations s"
+            " JOIN work_orders w ON w.work_order_id = s.work_order_id"
+            " WHERE s.station_id = ?"
+            " AND ((w.status = ? AND s.returned_us IS NULL) OR w.status = ?)"
+            " ORDER BY w.order_seq LIMIT 1",
+            (station_id, ORDER_STARTED, ORDER_WAITING),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["status"] == ORDER_WAITING:
+            reason = "work_order_waiting"
+        else:
+            reason = "work_order_maintenance"
+        return {
+            "work_order_id": row["work_order_id"],
+            "status": row["status"],
+            "reason": reason,
+        }
+
+    def dispatch_hold(self, station_id: str) -> dict:
+        """Whether this station's routine dispatch is paused by a work order."""
+
+        self.get_station(station_id)
+        with self.db.read() as conn:
+            hold = self._dispatch_block_locked(conn, station_id)
+        return {
+            "station_id": station_id,
+            "routine_dispatch_paused": hold is not None,
+            "work_order_id": hold["work_order_id"] if hold else None,
+            "work_order_status": hold["status"] if hold else None,
+            "reason": hold["reason"] if hold else None,
+        }
+
+    @staticmethod
+    def _order_fingerprint(station_ids: Iterable[str]) -> str:
+        # Idempotency is keyed on the work order id *and the station set* only:
+        # a different description under the same id is still the same order.
+        return fingerprint({"stations": sorted(set(station_ids))})
+
+    def _active_order_for_station_locked(self, conn, station_id: str, now_us: int):
+        """Earlier non-cancelled order still holding this station, if any.
+
+        A started order holds a station only until that station is handed back;
+        an order that is still waiting has handed back nothing and therefore
+        holds every station in its set.
+        """
+
+        return conn.execute(
+            "SELECT w.* FROM work_order_stations s"
+            " JOIN work_orders w ON w.work_order_id = s.work_order_id"
+            " WHERE s.station_id = ?"
+            " AND (w.status = ? OR (w.status = ? AND s.returned_us IS NULL))"
+            " ORDER BY w.order_seq LIMIT 1",
+            (station_id, ORDER_WAITING, ORDER_STARTED),
+        ).fetchone()
+
+    def _order_blockers_locked(self, conn, order_row, now_us: int) -> list[dict]:
+        blockers: list[dict] = []
+        stations = conn.execute(
+            "SELECT station_id, returned_us FROM work_order_stations"
+            " WHERE work_order_id = ? ORDER BY position",
+            (order_row["work_order_id"],),
+        ).fetchall()
+        for station in stations:
+            sid = station["station_id"]
+            active = conn.execute(
+                "SELECT 1 FROM attempts a JOIN tasks t ON t.task_id = a.task_id"
+                " WHERE t.station_id = ? AND a.closed = ? AND a.lease_until_us > ? LIMIT 1",
+                (sid, CLOSED_OPEN, now_us),
+            ).fetchone()
+            if active is not None:
+                blockers.append({"station_id": sid, "reason": "active_routine_lease"})
+                continue
+            earlier = self._active_order_for_station_locked(conn, sid, now_us)
+            if earlier is not None and earlier["order_seq"] < order_row["order_seq"]:
+                blockers.append(
+                    {
+                        "station_id": sid,
+                        "reason": "earlier_work_order",
+                        "work_order_id": earlier["work_order_id"],
+                    }
+                )
+        return blockers
+
+    def _order_stations_locked(self, conn, order_row) -> list[dict]:
+        rows = conn.execute(
+            "SELECT s.station_id, s.position, s.returned_us,"
+            " (SELECT COUNT(*) FROM work_order_reports r"
+            "   WHERE r.work_order_id = s.work_order_id"
+            "     AND r.station_id = s.station_id) AS report_count"
+            " FROM work_order_stations s WHERE s.work_order_id = ?"
+            " ORDER BY s.position",
+            (order_row["work_order_id"],),
+        ).fetchall()
+        result = []
+        for row in rows:
+            if order_row["status"] == ORDER_STARTED:
+                returned = row["returned_us"] is not None
+            elif order_row["status"] == ORDER_COMPLETED:
+                returned = True
+            else:
+                returned = False
+            rounds = conn.execute(
+                "SELECT * FROM work_order_rounds WHERE work_order_id = ? AND station_id = ?"
+                " ORDER BY round_no",
+                (order_row["work_order_id"], row["station_id"]),
+            ).fetchall()
+            current = next((r for r in rounds if r["state"] == ROUND_ACTIVE), None)
+            result.append(
+                {
+                    "station_id": row["station_id"],
+                    "returned": returned,
+                    "returned_at": iso_utc(from_us(row["returned_us"]))
+                    if row["returned_us"]
+                    else None,
+                    "reports": row["report_count"],
+                    "current_round": self._round_json(current) if current else None,
+                    "rounds": [self._round_json(r) for r in rounds],
+                }
+            )
+        return result
+
+    def _round_json(self, row) -> dict:
+        return {
+            "round_id": row["round_id"],
+            "round_no": row["round_no"],
+            "state": row["state"],
+            "started_at": iso_utc(from_us(row["started_us"])),
+            "decided_at": iso_utc(from_us(row["decided_us"])) if row["decided_us"] else None,
+            "accepted_report_id": row["accepted_report_id"],
+        }
+
+    def _order_json_locked(self, conn, order_row) -> dict:
+        stations = self._order_stations_locked(conn, order_row)
+        return {
+            "work_order_id": order_row["work_order_id"],
+            "stations": json.loads(order_row["stations_json"]),
+            "description": order_row["description"],
+            "status": order_row["status"],
+            "submitted_at": iso_utc(from_us(order_row["submitted_us"])),
+            "start_requested_at": iso_utc(from_us(order_row["start_requested_us"]))
+            if order_row["start_requested_us"]
+            else None,
+            "started_at": iso_utc(from_us(order_row["started_us"]))
+            if order_row["started_us"]
+            else None,
+            "cancelled_at": iso_utc(from_us(order_row["cancelled_us"]))
+            if order_row["cancelled_us"]
+            else None,
+            "completed_at": iso_utc(from_us(order_row["completed_us"]))
+            if order_row["completed_us"]
+            else None,
+            "stations_detail": stations,
+        }
+
+    def submit_work_order(
+        self,
+        work_order_id: str,
+        station_ids: Iterable[str],
+        description: Optional[str] = None,
+    ) -> dict:
+        if not work_order_id:
+            raise ApiError(400, "missing_work_order_id", "work_order_id is required")
+        stations = sorted({str(s) for s in station_ids})
+        if not stations:
+            raise ApiError(400, "missing_stations", "at least one station is required")
+        for sid in stations:
+            self.get_station(sid)
+        order_fingerprint = self._order_fingerprint(stations)
+        now_us = to_us(self.now())
+
+        with self.db.write() as conn:
+            previous = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            if previous is not None:
+                if previous["fingerprint"] != order_fingerprint:
+                    raise ApiError(
+                        409,
+                        "work_order_conflict",
+                        "work_order_id was already submitted with a different station set",
+                    )
+                return {
+                    "replayed": True,
+                    **self._order_json_locked(conn, previous),
+                }
+
+            # All stations must already exist; re-checked under the write lock.
+            for sid in stations:
+                found = conn.execute(
+                    "SELECT station_id FROM stations WHERE station_id = ?", (sid,)
+                ).fetchone()
+                if found is None:
+                    raise ApiError(404, "unknown_station", f"station {sid!r} not found")
+
+            conn.execute(
+                "INSERT INTO work_orders (work_order_id, stations_json, fingerprint,"
+                " description, status, submitted_us) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    work_order_id,
+                    json.dumps(stations),
+                    order_fingerprint,
+                    description,
+                    ORDER_WAITING,
+                    now_us,
+                ),
+            )
+            for position, sid in enumerate(stations):
+                conn.execute(
+                    "INSERT INTO work_order_stations (work_order_id, station_id, position,"
+                    " returned_us) VALUES (?, ?, ?, NULL)",
+                    (work_order_id, sid, position),
+                )
+            row = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            return {"replayed": False, **self._order_json_locked(conn, row)}
+
+    def start_work_order(self, work_order_id: str) -> dict:
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            self._mark_missed_locked(conn, now_us)
+            row = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "unknown_work_order", f"work order {work_order_id!r} not found")
+            if row["status"] == ORDER_STARTED:
+                # Starting is idempotent while the order is in maintenance; no
+                # partial stations are ever granted, so a retry is harmless.
+                return {"started": True, **self._order_json_locked(conn, row)}
+            if row["status"] == ORDER_COMPLETED:
+                return {"started": True, **self._order_json_locked(conn, row)}
+            if row["status"] == ORDER_CANCELLED:
+                raise ApiError(
+                    409, "work_order_cancelled", "work order was cancelled"
+                )
+
+            blockers = self._order_blockers_locked(conn, row, now_us)
+            if blockers:
+                return {
+                    "started": False,
+                    "work_order_id": work_order_id,
+                    "status": ORDER_WAITING,
+                    "blockers": blockers,
+                }
+
+            conn.execute(
+                "UPDATE work_orders SET status = ?, started_us = ?,"
+                " start_requested_us = COALESCE(start_requested_us, ?)"
+                " WHERE work_order_id = ?",
+                (ORDER_STARTED, now_us, now_us, work_order_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            return {"started": True, **self._order_json_locked(conn, row)}
+
+    def cancel_work_order(self, work_order_id: str) -> dict:
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "unknown_work_order", f"work order {work_order_id!r} not found")
+            if row["status"] == ORDER_CANCELLED:
+                return self._order_json_locked(conn, row)
+            if row["status"] == ORDER_STARTED:
+                raise ApiError(
+                    409,
+                    "work_order_started",
+                    "a started work order is closed by handing stations back, not cancelled",
+                )
+            if row["status"] == ORDER_COMPLETED:
+                raise ApiError(409, "work_order_completed", "work order is already completed")
+            conn.execute(
+                "UPDATE work_orders SET status = ?, cancelled_us = ? WHERE work_order_id = ?",
+                (ORDER_CANCELLED, now_us, work_order_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            result = self._order_json_locked(conn, row)
+            result["cancelled"] = True
+            return result
+
+    def get_work_order(self, work_order_id: str) -> dict:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "unknown_work_order", f"work order {work_order_id!r} not found")
+            return self._order_json_locked(conn, row)
+
+    def list_work_orders(self, station_id: Optional[str] = None) -> list[dict]:
+        with self.db.read() as conn:
+            if station_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM work_orders ORDER BY order_seq"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT w.* FROM work_orders w JOIN work_order_stations s"
+                    " ON s.work_order_id = w.work_order_id"
+                    " WHERE s.station_id = ? ORDER BY w.order_seq",
+                    (station_id,),
+                ).fetchall()
+            return [self._order_json_locked(conn, r) for r in rows]
+
+    def _require_started_station_locked(self, conn, work_order_id: str, station_id: str):
+        order = conn.execute(
+            "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+        ).fetchone()
+        if order is None:
+            raise ApiError(404, "unknown_work_order", f"work order {work_order_id!r} not found")
+        station = conn.execute(
+            "SELECT * FROM work_order_stations WHERE work_order_id = ? AND station_id = ?",
+            (work_order_id, station_id),
+        ).fetchone()
+        if station is None:
+            raise ApiError(
+                404,
+                "station_not_in_order",
+                f"station {station_id!r} is not part of work order {work_order_id!r}",
+            )
+        return order, station
+
+    def start_round(
+        self, work_order_id: str, station_id: str, round_id: Optional[str] = None
+    ) -> dict:
+        """Start a trial-run round.  Any currently undecided round is superseded,
+        so its not-yet-accepted reports are rejected from then on."""
+
+        if not round_id:
+            round_id = f"round-{secrets.token_hex(6)}"
+        if not round_id:
+            raise ApiError(400, "missing_round_id", "round_id must not be empty")
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            order, station = self._require_started_station_locked(
+                conn, work_order_id, station_id
+            )
+            if order["status"] == ORDER_CANCELLED:
+                raise ApiError(409, "work_order_cancelled", "work order was cancelled")
+            if order["status"] == ORDER_WAITING:
+                raise ApiError(
+                    409, "work_order_not_started", "work order has not started yet"
+                )
+            # A handed-back station refuses further reports whether the order is
+            # still in maintenance for its siblings or already completed.
+            if station["returned_us"] is not None:
+                raise ApiError(
+                    409, "station_returned", "station has already been handed back"
+                )
+            existing = conn.execute(
+                "SELECT * FROM work_order_rounds WHERE work_order_id = ? AND station_id = ?"
+                " AND round_id = ?",
+                (work_order_id, station_id, round_id),
+            ).fetchone()
+            if existing is not None:
+                # Retry with the same round identifier: return the same round.
+                return {
+                    "replayed": True,
+                    **self._round_json(existing),
+                    **self._station_round_view_locked(conn, work_order_id, station_id),
+                }
+            conn.execute(
+                "UPDATE work_order_rounds SET state = ?, decided_us = ?"
+                " WHERE work_order_id = ? AND station_id = ? AND state = ?",
+                (ROUND_SUPERSEDED, now_us, work_order_id, station_id, ROUND_ACTIVE),
+            )
+            round_no = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(round_no), 0) AS n FROM work_order_rounds"
+                    " WHERE work_order_id = ? AND station_id = ?",
+                    (work_order_id, station_id),
+                ).fetchone()["n"]
+            ) + 1
+            conn.execute(
+                "INSERT INTO work_order_rounds (work_order_id, station_id, round_no,"
+                " round_id, state, started_us) VALUES (?, ?, ?, ?, ?, ?)",
+                (work_order_id, station_id, round_no, round_id, ROUND_ACTIVE, now_us),
+            )
+            row = conn.execute(
+                "SELECT * FROM work_order_rounds WHERE work_order_id = ? AND station_id = ?"
+                " AND round_id = ?",
+                (work_order_id, station_id, round_id),
+            ).fetchone()
+            response = {"replayed": False, **self._round_json(row)}
+            response.update(self._station_round_view_locked(conn, work_order_id, station_id))
+            return response
+
+    def _station_round_view_locked(self, conn, work_order_id: str, station_id: str) -> dict:
+        station = conn.execute(
+            "SELECT * FROM work_order_stations WHERE work_order_id = ? AND station_id = ?",
+            (work_order_id, station_id),
+        ).fetchone()
+        return {
+            "work_order_id": work_order_id,
+            "station_id": station_id,
+            "returned": station["returned_us"] is not None,
+            "returned_at": iso_utc(from_us(station["returned_us"]))
+            if station["returned_us"]
+            else None,
+        }
+
+    def report_trial(
+        self,
+        work_order_id: str,
+        station_id: str,
+        round_id: str,
+        report_id: str,
+        outcome: str,
+        result: Any = None,
+    ) -> dict:
+        if not report_id:
+            raise ApiError(400, "missing_report_id", "report_id is required")
+        if outcome not in TRIAL_OUTCOMES:
+            raise ApiError(
+                400,
+                "invalid_outcome",
+                f"outcome must be one of {', '.join(TRIAL_OUTCOMES)}",
+            )
+        report_fingerprint = fingerprint(
+            {
+                "work_order_id": work_order_id,
+                "station_id": station_id,
+                "round_id": round_id,
+                "outcome": outcome,
+                "result": result,
+            }
+        )
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            previous = conn.execute(
+                "SELECT * FROM work_order_reports WHERE report_id = ?", (report_id,)
+            ).fetchone()
+            if previous is not None:
+                if previous["fingerprint"] != report_fingerprint:
+                    raise ApiError(
+                        409,
+                        "report_id_conflict",
+                        "report_id was already accepted with different content",
+                    )
+                return {"replayed": True, **json.loads(previous["response_json"])}
+
+            order, station = self._require_started_station_locked(
+                conn, work_order_id, station_id
+            )
+            if order["status"] == ORDER_CANCELLED:
+                raise ApiError(409, "work_order_cancelled", "work order was cancelled")
+            if order["status"] == ORDER_WAITING:
+                raise ApiError(
+                    409, "work_order_not_started", "work order has not started yet"
+                )
+            if station["returned_us"] is not None:
+                raise ApiError(
+                    409, "station_returned", "station has already been handed back"
+                )
+            rnd = conn.execute(
+                "SELECT * FROM work_order_rounds WHERE work_order_id = ? AND station_id = ?"
+                " AND round_id = ?",
+                (work_order_id, station_id, round_id),
+            ).fetchone()
+            if rnd is not None and rnd["state"] != ROUND_ACTIVE:
+                # This round already accepted its one result, or a newer round
+                # superseded it.  Its outstanding reports are dead.
+                raise ApiError(
+                    409,
+                    "round_superseded",
+                    "this trial round is no longer current (decided or superseded);"
+                    " start a new round",
+                )
+            if rnd is None:
+                # A report under a fresh round identifier opens that round and
+                # supersedes the previous undecided one: reports still pending
+                # against the old round stop being admissible.
+                conn.execute(
+                    "UPDATE work_order_rounds SET state = ?, decided_us = ?"
+                    " WHERE work_order_id = ? AND station_id = ? AND state = ?",
+                    (ROUND_SUPERSEDED, now_us, work_order_id, station_id, ROUND_ACTIVE),
+                )
+                round_no = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(round_no), 0) AS n FROM work_order_rounds"
+                        " WHERE work_order_id = ? AND station_id = ?",
+                        (work_order_id, station_id),
+                    ).fetchone()["n"]
+                ) + 1
+                conn.execute(
+                    "INSERT INTO work_order_rounds (work_order_id, station_id, round_no,"
+                    " round_id, state, started_us) VALUES (?, ?, ?, ?, ?, ?)",
+                    (work_order_id, station_id, round_no, round_id, ROUND_ACTIVE, now_us),
+                )
+                rnd = conn.execute(
+                    "SELECT * FROM work_order_rounds WHERE work_order_id = ?"
+                    " AND station_id = ? AND round_id = ?",
+                    (work_order_id, station_id, round_id),
+                ).fetchone()
+
+            encoded = json.dumps(result, sort_keys=True) if result is not None else None
+            if outcome == TRIAL_QUALIFIED:
+                conn.execute(
+                    "UPDATE work_order_rounds SET state = ?, decided_us = ?,"
+                    " accepted_report_id = ? WHERE work_order_id = ? AND station_id = ?"
+                    " AND round_id = ?",
+                    (ROUND_QUALIFIED, now_us, report_id, work_order_id, station_id, round_id),
+                )
+                conn.execute(
+                    "UPDATE work_order_stations SET returned_us = ?"
+                    " WHERE work_order_id = ? AND station_id = ? AND returned_us IS NULL",
+                    (now_us, work_order_id, station_id),
+                )
+                self._maybe_complete_order_locked(conn, work_order_id, now_us)
+                station_state = "returned"
+            else:
+                conn.execute(
+                    "UPDATE work_order_rounds SET state = ?, decided_us = ?,"
+                    " accepted_report_id = ? WHERE work_order_id = ? AND station_id = ?"
+                    " AND round_id = ?",
+                    (ROUND_FAILED, now_us, report_id, work_order_id, station_id, round_id),
+                )
+                station_state = "failed_awaiting_new_round"
+
+            refreshed_station = conn.execute(
+                "SELECT * FROM work_order_stations WHERE work_order_id = ? AND station_id = ?",
+                (work_order_id, station_id),
+            ).fetchone()
+            refreshed_order = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            response = {
+                "work_order_id": work_order_id,
+                "station_id": station_id,
+                "round_id": round_id,
+                "round_no": rnd["round_no"],
+                "report_id": report_id,
+                "outcome": outcome,
+                "result": result,
+                "accepted_at": iso_utc(from_us(now_us)),
+                "station_state": station_state,
+                "returned": refreshed_station["returned_us"] is not None,
+                "returned_at": iso_utc(from_us(refreshed_station["returned_us"]))
+                if refreshed_station["returned_us"]
+                else None,
+                "work_order_status": refreshed_order["status"],
+                "completed_at": iso_utc(from_us(refreshed_order["completed_us"]))
+                if refreshed_order["completed_us"]
+                else None,
+            }
+            conn.execute(
+                "INSERT INTO work_order_reports (report_id, fingerprint, work_order_id,"
+                " station_id, round_id, round_no, outcome, result_json, response_json,"
+                " accepted_us) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    report_id,
+                    report_fingerprint,
+                    work_order_id,
+                    station_id,
+                    round_id,
+                    rnd["round_no"],
+                    outcome,
+                    encoded,
+                    json.dumps(response, sort_keys=True),
+                    now_us,
+                ),
+            )
+            return {"replayed": False, **response}
+
+    def _maybe_complete_order_locked(self, conn, work_order_id: str, now_us: int) -> None:
+        remaining = conn.execute(
+            "SELECT COUNT(*) AS n FROM work_order_stations"
+            " WHERE work_order_id = ? AND returned_us IS NULL",
+            (work_order_id,),
+        ).fetchone()["n"]
+        if remaining == 0:
+            conn.execute(
+                "UPDATE work_orders SET status = ?, completed_us = ?"
+                " WHERE work_order_id = ? AND status = ?",
+                (ORDER_COMPLETED, now_us, work_order_id, ORDER_STARTED),
+            )
+
+    def list_trial_reports(self, work_order_id: str, station_id: Optional[str] = None) -> list[dict]:
+        self.get_work_order(work_order_id)
+        sql = "SELECT * FROM work_order_reports WHERE work_order_id = ?"
+        args: list[Any] = [work_order_id]
+        if station_id is not None:
+            sql += " AND station_id = ?"
+            args.append(station_id)
+        sql += " ORDER BY accepted_us, report_id"
+        with self.db.read() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        return [
+            {
+                "report_id": r["report_id"],
+                "station_id": r["station_id"],
+                "round_id": r["round_id"],
+                "round_no": r["round_no"],
+                "outcome": r["outcome"],
+                "result": json.loads(r["result_json"]) if r["result_json"] else None,
+                "accepted_at": iso_utc(from_us(r["accepted_us"])),
+            }
+            for r in rows
+        ]

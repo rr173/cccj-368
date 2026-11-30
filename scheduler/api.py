@@ -14,6 +14,16 @@ POST /api/stations/{station}/claims             claim one due self-check
 POST /api/stations/{station}/tasks/{task_id}/reports   report completion
 POST /api/stations/{station}/tasks/{task_id}/releases  hand a lease back early
 GET  /api/stations/{station}/tasks/{task_id}    inspect one task
+GET  /api/stations/{station}/dispatch           is routine dispatch paused by a work order?
+POST /api/work-orders                           submit a maintenance work order
+GET  /api/work-orders?station_id=               list work orders
+GET  /api/work-orders/{id}                      order with per-station hand-back state
+POST /api/work-orders/{id}/start                request the group start
+POST /api/work-orders/{id}/cancel               withdraw a waiting order
+POST /api/work-orders/{id}/stations/{s}/rounds  start a trial-run round
+GET  /api/work-orders/{id}/stations/{s}/rounds  list rounds for a station
+POST /api/work-orders/{id}/reports              submit a trial-run result
+GET  /api/work-orders/{id}/reports?station_id=  accepted trial reports
 GET  /api/clock                                 simulated clock
 POST /api/clock                                 set/advance simulated clock (demo)
 """
@@ -68,6 +78,25 @@ class ReportIn(BaseModel):
 
 class ReleaseIn(BaseModel):
     attempt_token: str = Field(min_length=1)
+
+
+class WorkOrderIn(BaseModel):
+    work_order_id: str = Field(min_length=1, max_length=128)
+    stations: list[str] = Field(min_length=1)
+    description: Optional[str] = Field(default=None, max_length=500)
+
+
+class RoundIn(BaseModel):
+    round_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class TrialReportIn(BaseModel):
+    work_order_id: str = Field(min_length=1, max_length=128)
+    station_id: str = Field(min_length=1, max_length=64)
+    round_id: str = Field(min_length=1, max_length=128)
+    report_id: str = Field(min_length=1, max_length=128)
+    outcome: str = Field(min_length=1)
+    result: Any = None
 
 
 class ClockIn(BaseModel):
@@ -192,6 +221,83 @@ def create_app(
     @app.post("/api/stations/{station_id}/tasks/{task_id}/releases", status_code=201)
     def release(station_id: str, task_id: int, body: ReleaseIn) -> dict:
         return scheduler.release(station_id, task_id, body.attempt_token)
+
+    # -- maintenance work orders ---------------------------------------------
+    @app.post("/api/work-orders", status_code=201)
+    def submit_work_order(body: WorkOrderIn) -> dict:
+        return scheduler.submit_work_order(
+            body.work_order_id, body.stations, body.description
+        )
+
+    @app.get("/api/work-orders")
+    def list_work_orders(station_id: Optional[str] = Query(default=None)) -> dict:
+        return {"work_orders": scheduler.list_work_orders(station_id)}
+
+    @app.get("/api/work-orders/{work_order_id}")
+    def get_work_order(work_order_id: str) -> dict:
+        return scheduler.get_work_order(work_order_id)
+
+    @app.post("/api/work-orders/{work_order_id}/start")
+    def start_work_order(work_order_id: str) -> dict:
+        return scheduler.start_work_order(work_order_id)
+
+    @app.post("/api/work-orders/{work_order_id}/cancel")
+    def cancel_work_order(work_order_id: str) -> dict:
+        return scheduler.cancel_work_order(work_order_id)
+
+    @app.post("/api/work-orders/{work_order_id}/stations/{station_id}/rounds", status_code=201)
+    def start_round(work_order_id: str, station_id: str, body: RoundIn) -> dict:
+        return scheduler.start_round(work_order_id, station_id, body.round_id)
+
+    @app.get("/api/work-orders/{work_order_id}/stations/{station_id}/rounds")
+    def list_rounds(work_order_id: str, station_id: str) -> dict:
+        order = scheduler.get_work_order(work_order_id)
+        station = next(
+            (s for s in order["stations_detail"] if s["station_id"] == station_id), None
+        )
+        if station is None:
+            raise ApiError(
+                404,
+                "station_not_in_order",
+                f"station {station_id!r} is not part of work order {work_order_id!r}",
+            )
+        return {
+            "work_order_id": work_order_id,
+            "station_id": station_id,
+            "returned": station["returned"],
+            "current_round": station["current_round"],
+            "rounds": station["rounds"],
+        }
+
+    @app.post("/api/work-orders/{work_order_id}/reports", status_code=201)
+    def report_trial(work_order_id: str, body: TrialReportIn) -> dict:
+        if body.work_order_id != work_order_id:
+            raise ApiError(
+                409,
+                "work_order_mismatch",
+                "work_order_id in the body does not match the path",
+            )
+        return scheduler.report_trial(
+            work_order_id,
+            body.station_id,
+            body.round_id,
+            body.report_id,
+            body.outcome,
+            body.result,
+        )
+
+    @app.get("/api/work-orders/{work_order_id}/reports")
+    def list_trial_reports(
+        work_order_id: str, station_id: Optional[str] = Query(default=None)
+    ) -> dict:
+        return {
+            "work_order_id": work_order_id,
+            "reports": scheduler.list_trial_reports(work_order_id, station_id),
+        }
+
+    @app.get("/api/stations/{station_id}/dispatch")
+    def station_dispatch(station_id: str) -> dict:
+        return scheduler.dispatch_hold(station_id)
 
     # -- simulated clock (demo / test aid) -----------------------------------
     @app.get("/api/clock")

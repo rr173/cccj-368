@@ -108,6 +108,79 @@ CREATE TABLE IF NOT EXISTS reports (
     created_us     INTEGER NOT NULL
 );
 
+-- ---------------------------------------------------------------------------
+-- Maintenance work orders
+--
+-- A work order is submitted for a set of stations and immediately suppresses
+-- *new* routine self-check claims for them.  It may not start until every
+-- station is free of a valid routine lease and of an earlier active work
+-- order.  After start, each station is handed back by a qualified trial run.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS work_orders (
+    order_seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id      TEXT NOT NULL UNIQUE,
+    stations_json      TEXT NOT NULL,       -- canonical JSON array, sorted
+    fingerprint        TEXT NOT NULL,       -- idempotency: station set only
+    description        TEXT,
+    status             TEXT NOT NULL,       -- waiting | started | completed | cancelled
+    submitted_us       INTEGER NOT NULL,
+    start_requested_us INTEGER,
+    started_us         INTEGER,
+    cancelled_us       INTEGER,
+    completed_us       INTEGER
+);
+CREATE INDEX IF NOT EXISTS work_orders_status ON work_orders (status, order_seq);
+
+-- One row per station in a work order.  returned_us is set exactly when the
+-- station is handed back (only a qualified trial run does that).
+CREATE TABLE IF NOT EXISTS work_order_stations (
+    work_order_id TEXT NOT NULL,
+    station_id    TEXT NOT NULL,
+    position      INTEGER NOT NULL,
+    returned_us   INTEGER,
+    PRIMARY KEY (work_order_id, station_id)
+);
+CREATE INDEX IF NOT EXISTS work_order_stations_station
+    ON work_order_stations (station_id, work_order_id);
+
+-- Trial-run rounds.  A round accepts at most one result.  Starting a new round
+-- supersedes the current undecided one; the old round's round_id can no longer
+-- be reported to.  A qualified round hands the station back; a failed round
+-- leaves it in maintenance and requires a new round.
+CREATE TABLE IF NOT EXISTS work_order_rounds (
+    round_row_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id      TEXT NOT NULL,
+    station_id         TEXT NOT NULL,
+    round_no           INTEGER NOT NULL,
+    round_id           TEXT NOT NULL,
+    state              TEXT NOT NULL,       -- active | qualified | failed | superseded
+    started_us         INTEGER NOT NULL,
+    decided_us         INTEGER,
+    accepted_report_id TEXT,
+    UNIQUE (work_order_id, station_id, round_no),
+    UNIQUE (work_order_id, station_id, round_id)
+);
+CREATE INDEX IF NOT EXISTS work_order_rounds_lookup
+    ON work_order_rounds (work_order_id, station_id, round_no);
+
+-- Idempotency ledger for accepted trial-run reports.  Rows survive new rounds,
+-- returns, order completion and service restarts, so an accepted report can
+-- always be replayed verbatim and a changed body under the same id conflicts.
+CREATE TABLE IF NOT EXISTS work_order_reports (
+    report_id      TEXT PRIMARY KEY,
+    fingerprint    TEXT NOT NULL,
+    work_order_id  TEXT NOT NULL,
+    station_id     TEXT NOT NULL,
+    round_id       TEXT NOT NULL,
+    round_no       INTEGER NOT NULL,
+    outcome        TEXT NOT NULL,           -- qualified | failed
+    result_json    TEXT,
+    response_json  TEXT NOT NULL,
+    accepted_us    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS work_order_reports_lookup
+    ON work_order_reports (work_order_id, station_id, round_no);
+
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
