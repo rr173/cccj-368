@@ -247,6 +247,117 @@ CREATE TABLE IF NOT EXISTS delivery_handovers (
     UNIQUE (station_id, handover_seq)
 );
 
+-- ---------------------------------------------------------------------------
+-- Sensor registry, work-order provisioning, installations and batch recalls
+--
+-- A sensor serial belongs to exactly one batch.  Stock of one batch is
+-- interchangeable: provisioning reserves one unit of *quota* per planned
+-- position, and the crew later installs any qualified in-stock serial of the
+-- planned batch against that reservation.  Recalls are per batch: in-stock
+-- units are quarantined, unused reservations lapse, installed units stay in
+-- place (and hold the station's routine dispatch) until they are swapped out.
+-- ---------------------------------------------------------------------------
+
+-- Known batches; a row appears on first registration or on recall.
+-- recalled_us is set exactly once and never cleared.
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id             TEXT PRIMARY KEY,
+    first_seen_us        INTEGER NOT NULL,
+    recalled_us          INTEGER,
+    recall_reason        TEXT,
+    recall_effects_json  TEXT     -- counts frozen at recall time, for replay
+);
+
+-- Sensor registry.  status: in_stock | installed | quarantined.
+CREATE TABLE IF NOT EXISTS sensors (
+    serial        TEXT PRIMARY KEY,
+    batch_id      TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    registered_us INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sensors_batch ON sensors (batch_id, status);
+
+-- Provisioning plan: one row per (work order, station, position).  The batch
+-- may be changed by a later application; the row itself is never deleted.
+CREATE TABLE IF NOT EXISTS work_order_parts (
+    work_order_id TEXT NOT NULL,
+    station_id    TEXT NOT NULL,
+    position      TEXT NOT NULL,
+    batch_id      TEXT NOT NULL,
+    created_us    INTEGER NOT NULL,
+    updated_us    INTEGER NOT NULL,
+    PRIMARY KEY (work_order_id, station_id, position)
+);
+CREATE INDEX IF NOT EXISTS work_order_parts_station
+    ON work_order_parts (station_id, work_order_id);
+
+-- Stock reservations: one row per requirement instance.  A new or changed
+-- requirement takes one unit of in-stock quota (state active) until the work
+-- order installs a physical unit (used), the plan is re-batched or the order
+-- is cancelled (released), or the batch is recalled (lapsed).
+CREATE TABLE IF NOT EXISTS part_reservations (
+    reservation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id  TEXT NOT NULL,
+    station_id     TEXT NOT NULL,
+    position       TEXT NOT NULL,
+    batch_id       TEXT NOT NULL,
+    state          TEXT NOT NULL,   -- active | used | released | lapsed
+    request_id     TEXT NOT NULL,
+    created_us     INTEGER NOT NULL,
+    closed_us      INTEGER
+);
+-- At most one active reservation per planned position.
+CREATE UNIQUE INDEX IF NOT EXISTS part_reservations_one_active
+    ON part_reservations (work_order_id, station_id, position) WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS part_reservations_batch
+    ON part_reservations (batch_id, state);
+CREATE INDEX IF NOT EXISTS part_reservations_order
+    ON part_reservations (work_order_id, station_id, position);
+
+-- Idempotency ledger for provisioning applications.
+CREATE TABLE IF NOT EXISTS part_requests (
+    request_id    TEXT PRIMARY KEY,
+    fingerprint   TEXT NOT NULL,
+    work_order_id TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_us    INTEGER NOT NULL
+);
+
+-- Installation ledger: one row per performed swap; also the idempotency
+-- ledger for install requests (request_id + content fingerprint).
+CREATE TABLE IF NOT EXISTS installations (
+    install_seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id     TEXT NOT NULL UNIQUE,
+    fingerprint    TEXT NOT NULL,
+    work_order_id  TEXT NOT NULL,
+    station_id     TEXT NOT NULL,
+    position       TEXT NOT NULL,
+    batch_id       TEXT NOT NULL,
+    reservation_id INTEGER NOT NULL,
+    old_serial     TEXT,
+    new_serial     TEXT NOT NULL,
+    installed_us   INTEGER NOT NULL,
+    response_json  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS installations_station
+    ON installations (station_id, position, install_seq);
+CREATE INDEX IF NOT EXISTS installations_order
+    ON installations (work_order_id, install_seq);
+
+-- Current assembly: the serial physically sitting in each (station, position)
+-- right now.  Rows survive order completion and recalls; a swap replaces them.
+CREATE TABLE IF NOT EXISTS assembly (
+    station_id   TEXT NOT NULL,
+    position     TEXT NOT NULL,
+    serial       TEXT NOT NULL,
+    batch_id     TEXT NOT NULL,
+    install_seq  INTEGER NOT NULL,
+    installed_us INTEGER NOT NULL,
+    PRIMARY KEY (station_id, position)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS assembly_serial ON assembly (serial);
+CREATE INDEX IF NOT EXISTS assembly_batch ON assembly (batch_id);
+
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

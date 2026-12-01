@@ -30,6 +30,9 @@ PYTHONPATH=$PWD/_vendor_libs:$PWD python demo/maintenance_handover_demo.py
 # re-runnable duty-desk delivery / handover demo (two local HTTP desks)
 PYTHONPATH=$PWD/_vendor_libs:$PWD python demo/delivery_handover_demo.py
 
+# re-runnable field replacement demo (recall -> swap -> trial -> dispatch)
+PYTHONPATH=$PWD/_vendor_libs:$PWD python demo/field_replacement_demo.py
+
 # a simulated duty desk on its own (answers notifications with {"ack": id})
 PYTHONPATH=$PWD/_vendor_libs:$PWD python -m scheduler.desk --port 9100
 ```
@@ -228,6 +231,112 @@ All of this is serialized in SQLite, so simultaneous starts cannot split a
 group, a claim racing an order submission is either fully before or fully
 after the hold, and restarting the service resumes the same order state.
 
+## Sensor batches, provisioning and recalls
+
+Stations swap physical sensors during maintenance.  The service keeps a
+registry of every sensor **serial** and its **batch**, reserves stock for
+planned swaps, records which serial sits in which station position, and
+enforces supplier **recalls** per batch — all in the same SQLite database and
+the same serial transaction order as claims and trial reports.
+
+### Registry
+
+`POST /api/sensors` with `{serial, batch_id}` registers a unit.  A serial
+belongs to exactly one batch: re-registering the same serial and batch
+replays, a different batch is rejected 409 (`serial_batch_conflict`).  Units
+of one batch in stock are interchangeable.  `GET /api/sensors?batch_id=&status=`
+lists the registry, `GET /api/sensors/{serial}` shows one unit (including
+where it is installed), `GET /api/batches` shows per-batch stock, reservation
+and recall counts.
+
+### Provisioning a work order (备料)
+
+`POST /api/work-orders/{id}/parts` with
+`{request_id, items: [{station_id, position, batch_id}, ...]}` files one
+application: it may add positions or change the planned batch of positions
+across any stations of the order that have not been handed back, before or
+after the group start.
+
+* every **new** or **batch-changed** requirement immediately holds one unit
+  of *in-stock quota* of its batch (a reservation) until the order installs a
+  physical unit for it; re-requesting the current batch of a position whose
+  reservation is still open is a no-op, and re-requesting it after the
+  reservation was consumed re-provisions the position;
+* the application is **atomic**: it is validated against usable stock
+  (in-stock units minus quota already reserved, per batch) before anything
+  moves, so either every listed position is satisfied or the previous plan
+  and reservations stand untouched (`insufficient_stock`, 409);
+* re-batching a position releases its old reservation in the same
+  transaction; the `request_id` is idempotent (same content replays,
+  different content conflicts 409);
+* a work order **start** still needs the original checks *and* every planned
+  position provisioned (`parts_not_provisioned` blocker); **cancelling** an
+  order releases its reservations.
+
+`GET /api/work-orders/{id}/parts` shows each planned position's batch,
+reservation history and install progress (`awaiting_provisioning |
+provisioned | installed`); the same summary rides in each station's
+`stations_detail[].parts` of `GET /api/work-orders/{id}`.
+
+### Installation (换装)
+
+Once the order has started, `POST /api/work-orders/{id}/installations` with
+`{request_id, station_id, position, serial}` swaps a physical unit in:
+
+* the serial must be an in-stock, non-quarantined unit of the **planned**
+  batch (`batch_mismatch`, `serial_quarantined`, `serial_already_installed`
+  — one serial never sits in two places);
+* the installation consumes the position's reservation; the removed unit
+  returns to stock, or enters **quarantine** when its batch is recalled, and
+  can never be installed again;
+* the request id is idempotent: the same id and content replays the original
+  result, the same id with different content is rejected 409
+  (`request_id_conflict`).
+
+`GET /api/stations/{s}/assembly` shows the serial currently in each position
+(and which of them are recalled); `GET /api/stations/{s}/assembly/history`
+lists every swap with its work order and old/new serials.
+
+### Recalls
+
+`POST /api/recalls` with `{batch_id, reason?}` recalls a batch, in one
+transaction:
+
+* in-stock units are quarantined, and units of the batch **arriving later**
+  are quarantined at registration;
+* unused reservations of the batch **lapse** (other batches keep theirs);
+* installed units **stay in place**: they keep showing in the assembly, and
+  `GET /api/recalls/{batch}/impact` lists the stations and positions still
+  carrying the batch — even when the installing work order closed long ago.
+
+While a station has a recalled unit in place, **new routine claims stop**
+(`dispatch_hold.reason: "recalled_part_installed"`); leases already granted
+still report, release or expire.  Swapping the last recalled unit out lifts
+the recall hold; any work-order hold of its own continues unaffected.
+Recalling is idempotent per batch and replays the frozen effect counts.
+
+### Trial runs under parts logistics
+
+A station may start a trial round only when **every position planned under
+that order is installed** (`parts_not_installed`) and **no recalled unit sits
+in place** (`recalled_part_installed`).  Stations that have assembly records
+or provisioning under the order must start rounds **explicitly**
+(`round_start_required`); stations with neither keep the original behaviour
+where a report under a fresh round id opens the round.
+
+After the round starts, any of these **invalidates** it
+(`state: "invalidated"`, new reports rejected 409 `round_invalidated`): a
+swap at the station, a change to this order's provisioning plan, or a recall
+hitting a batch currently in place.  Accepted reports still replay verbatim
+under their `report_id`, and only a *valid* round's `qualified` report hands
+the station back.
+
+All of it lives in SQLite under the same `BEGIN IMMEDIATE` serialization, so
+concurrent provisioning crews, installations and recalls take effect in one
+serial order, trial-report adoption and self-check dispatch agree with that
+order, and a restart resumes the registry, reservations, assembly and recall
+state exactly.
+
 ## Report delivery to duty desks
 
 Observation stations are unmanned between shifts.  When one shift hands over,
@@ -358,6 +467,15 @@ a fake transport via `create_app(delivery_transport=...)`.  Environment:
 | GET | `/api/work-orders/{id}/stations/{s}/rounds` | list rounds for a station |
 | POST | `/api/work-orders/{id}/reports` | submit a trial result |
 | GET | `/api/work-orders/{id}/reports?station_id=` | accepted trial reports |
+| GET/POST | `/api/sensors` | register / list sensor serials and batches |
+| GET | `/api/sensors/{serial}` | one sensor (batch, status, where installed) |
+| GET | `/api/batches` | per-batch stock, reservation and recall counts |
+| GET/POST | `/api/recalls` | list recalls / recall a batch |
+| GET | `/api/recalls/{batch}/impact` | stations/positions still carrying the batch |
+| GET/POST | `/api/work-orders/{id}/parts` | plan view / atomic provisioning application |
+| GET/POST | `/api/work-orders/{id}/installations` | swaps under the order / install a serial |
+| GET | `/api/stations/{s}/assembly` | serial currently in each position |
+| GET | `/api/stations/{s}/assembly/history` | every swap: work order, old/new serial |
 | GET/POST | `/api/clock` | simulated clock (demo/testing aid) |
 
 ### Example
@@ -451,6 +569,31 @@ duty desks (plain local HTTP servers) on a temporary database:
 It deletes its own demo database first, so it is safe to re-run.  Its HTTP
 client disables TLS verification for the plain-http desks, so it does not need
 a CA bundle in a minimal container.
+
+## Field replacement demo
+
+`demo/field_replacement_demo.py` starts a real uvicorn server on a temporary
+database and walks one station through a supplier recall over HTTP:
+
+1. `NORD-1` runs its routine self-checks; the registry holds batches `TH-A`
+   and `TH-B`.  `WO-1` provisions the `temp-probe` position, installs a
+   `TH-A` unit, trials qualified and completes.
+2. Weeks later the supplier recalls `TH-A`: in-stock units are quarantined,
+   a late `TH-A` arrival registers straight into quarantine, and the
+   **recall-impact query** lists `NORD-1`'s probe even though `WO-1` is long
+   completed.  New routine claims stop (`recalled_part_installed`).
+3. `WO-2` is filed; a three-position application against two in-stock `TH-B`
+   units fails atomically, then `temp-probe → TH-B` provisions.  A trial
+   round before the swap is refused (`parts_not_installed`).
+4. The swap consumes the reservation and sends the recalled unit to
+   quarantine; the install request replays idempotently and conflicts on
+   changed content.  The recall hold lifts, `WO-2`'s own hold continues.
+5. A re-provision plus a second swap invalidates the current round
+   (`round_invalidated`); a fresh round qualifies and hands `NORD-1` back.
+6. Routine self-checks dispatch again, and the reopened database shows the
+   registry, reservations, assembly and recall persisted.
+
+It deletes its own demo database first, so it is safe to re-run.
 
 If `httpx` cannot find a CA bundle in a minimal container, run either of the
 other demos with `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` (or the

@@ -30,6 +30,19 @@ POST /api/stations/{s}/delivery/handover        hand pending reports to a new de
 GET  /api/stations/{s}/delivery/notifications   pending/signed notifications
 POST /api/stations/{s}/delivery/notify           wake the outbox
 POST /api/stations/{s}/delivery/attempt          try one delivery synchronously
+POST /api/sensors                               register a sensor serial + batch
+GET  /api/sensors?batch_id=&status=             list sensors
+GET  /api/sensors/{serial}                      one sensor
+GET  /api/batches                               batches with stock/recall counts
+POST /api/recalls                               recall a batch {batch_id, reason?}
+GET  /api/recalls                               list recalled batches
+GET  /api/recalls/{batch}/impact                stations/positions still carrying it
+POST /api/work-orders/{id}/parts                provision positions (atomic)
+GET  /api/work-orders/{id}/parts?station_id=    plan + reservation/install progress
+POST /api/work-orders/{id}/installations        install a serial against a reservation
+GET  /api/work-orders/{id}/installations        swaps performed under the order
+GET  /api/stations/{s}/assembly                 serial currently in each position
+GET  /api/stations/{s}/assembly/history         every swap: order, old/new serial
 GET  /api/clock                                 simulated clock
 POST /api/clock                                 set/advance simulated clock (demo)
 """
@@ -124,6 +137,34 @@ class DeliveryHandoverIn(BaseModel):
     desk_url: str = Field(min_length=1, max_length=1000)
 
 
+class SensorIn(BaseModel):
+    serial: str = Field(min_length=1, max_length=128)
+    batch_id: str = Field(min_length=1, max_length=128)
+
+
+class RecallIn(BaseModel):
+    batch_id: str = Field(min_length=1, max_length=128)
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class PartItemIn(BaseModel):
+    station_id: str = Field(min_length=1, max_length=64)
+    position: str = Field(min_length=1, max_length=128)
+    batch_id: str = Field(min_length=1, max_length=128)
+
+
+class ProvisionIn(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    items: list[PartItemIn] = Field(min_length=1)
+
+
+class InstallIn(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    station_id: str = Field(min_length=1, max_length=64)
+    position: str = Field(min_length=1, max_length=128)
+    serial: str = Field(min_length=1, max_length=128)
+
+
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
@@ -157,7 +198,7 @@ def create_app(
             outbox.stop()
 
     app = FastAPI(
-        title="Station Self-Check Scheduler", version="1.1.0", lifespan=lifespan
+        title="Station Self-Check Scheduler", version="1.2.0", lifespan=lifespan
     )
     app.state.database = database
     app.state.scheduler = scheduler
@@ -338,6 +379,84 @@ def create_app(
     @app.get("/api/stations/{station_id}/dispatch")
     def station_dispatch(station_id: str) -> dict:
         return scheduler.dispatch_hold(station_id)
+
+    # -- sensor registry / batches / recalls ---------------------------------
+    @app.post("/api/sensors", status_code=201)
+    def register_sensor(body: SensorIn) -> dict:
+        return scheduler.register_sensor(body.serial, body.batch_id)
+
+    @app.get("/api/sensors")
+    def list_sensors(
+        batch_id: Optional[str] = Query(default=None),
+        status: Optional[str] = Query(default=None),
+    ) -> dict:
+        return {"sensors": scheduler.list_sensors(batch_id, status)}
+
+    @app.get("/api/sensors/{serial}")
+    def get_sensor(serial: str) -> dict:
+        return scheduler.get_sensor(serial)
+
+    @app.get("/api/batches")
+    def list_batches() -> dict:
+        return {"batches": scheduler.list_batches()}
+
+    @app.post("/api/recalls", status_code=201)
+    def recall_batch(body: RecallIn) -> dict:
+        return scheduler.recall_batch(body.batch_id, body.reason)
+
+    @app.get("/api/recalls")
+    def list_recalls() -> dict:
+        return {"recalls": scheduler.list_recalls()}
+
+    @app.get("/api/recalls/{batch_id}/impact")
+    def recall_impact(batch_id: str) -> dict:
+        return scheduler.recall_impact(batch_id)
+
+    # -- work-order parts: provisioning and installation ----------------------
+    @app.post("/api/work-orders/{work_order_id}/parts", status_code=201)
+    def provision_parts(work_order_id: str, body: ProvisionIn) -> dict:
+        return scheduler.provision_parts(
+            work_order_id,
+            body.request_id,
+            [item.model_dump() for item in body.items],
+        )
+
+    @app.get("/api/work-orders/{work_order_id}/parts")
+    def list_work_order_parts(
+        work_order_id: str, station_id: Optional[str] = Query(default=None)
+    ) -> dict:
+        return {
+            "work_order_id": work_order_id,
+            "parts": scheduler.list_work_order_parts(work_order_id, station_id),
+        }
+
+    @app.post("/api/work-orders/{work_order_id}/installations", status_code=201)
+    def install_part(work_order_id: str, body: InstallIn) -> dict:
+        return scheduler.install_part(
+            work_order_id,
+            body.request_id,
+            body.station_id,
+            body.position,
+            body.serial,
+        )
+
+    @app.get("/api/work-orders/{work_order_id}/installations")
+    def list_work_order_installations(work_order_id: str) -> dict:
+        return {
+            "work_order_id": work_order_id,
+            "installations": scheduler.list_work_order_installations(work_order_id),
+        }
+
+    @app.get("/api/stations/{station_id}/assembly")
+    def get_assembly(station_id: str) -> dict:
+        return scheduler.get_assembly(station_id)
+
+    @app.get("/api/stations/{station_id}/assembly/history")
+    def list_installations(station_id: str) -> dict:
+        return {
+            "station_id": station_id,
+            "installations": scheduler.list_installations(station_id),
+        }
 
     # -- report delivery to duty desks ---------------------------------------
     @app.get("/api/stations/{station_id}/delivery")

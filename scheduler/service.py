@@ -60,10 +60,24 @@ ROUND_ACTIVE = "active"
 ROUND_QUALIFIED = "qualified"
 ROUND_FAILED = "failed"
 ROUND_SUPERSEDED = "superseded"
+# A round whose station assembly, provisioning plan or in-place recall state
+# changed after it started: its not-yet-accepted reports are dead.
+ROUND_INVALIDATED = "invalidated"
 
 TRIAL_QUALIFIED = "qualified"
 TRIAL_FAILED = "failed"
 TRIAL_OUTCOMES = (TRIAL_QUALIFIED, TRIAL_FAILED)
+
+# Sensor registry / parts logistics
+SENSOR_IN_STOCK = "in_stock"
+SENSOR_INSTALLED = "installed"
+SENSOR_QUARANTINED = "quarantined"
+SENSOR_STATUSES = (SENSOR_IN_STOCK, SENSOR_INSTALLED, SENSOR_QUARANTINED)
+
+RESERVATION_ACTIVE = "active"
+RESERVATION_USED = "used"
+RESERVATION_RELEASED = "released"
+RESERVATION_LAPSED = "lapsed"
 
 # Report delivery to duty desks
 DELIVERY_ROUTINE = "routine_self_check"
@@ -1016,8 +1030,25 @@ class Scheduler:
     #   round.  While an active order still holds a station, routine claims stay
     #   suppressed; once the last one is handed back it is released.
 
+    def _recalled_in_place_locked(self, conn, station_id: str) -> list[dict]:
+        """Recalled-batch sensors still physically installed at the station."""
+
+        rows = conn.execute(
+            "SELECT a.position, a.serial, a.batch_id FROM assembly a"
+            " JOIN batches b ON b.batch_id = a.batch_id"
+            " WHERE a.station_id = ? AND b.recalled_us IS NOT NULL"
+            " ORDER BY a.position",
+            (station_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def _dispatch_block_locked(self, conn, station_id: str) -> Optional[dict]:
-        """Return the active work order suppressing routine dispatch, if any."""
+        """Return the active hold suppressing routine dispatch, if any.
+
+        A work order hold is reported first; a station with recalled parts
+        still in place is held even with no work order at all.  Existing
+        valid leases are unaffected either way: only *new* claims stop.
+        """
 
         row = conn.execute(
             "SELECT w.order_seq, w.work_order_id, w.status, s.returned_us"
@@ -1028,30 +1059,43 @@ class Scheduler:
             " ORDER BY w.order_seq LIMIT 1",
             (station_id, ORDER_STARTED, ORDER_WAITING),
         ).fetchone()
-        if row is None:
-            return None
-        if row["status"] == ORDER_WAITING:
-            reason = "work_order_waiting"
-        else:
-            reason = "work_order_maintenance"
-        return {
-            "work_order_id": row["work_order_id"],
-            "status": row["status"],
-            "reason": reason,
-        }
+        recalled = self._recalled_in_place_locked(conn, station_id)
+        if row is not None:
+            if row["status"] == ORDER_WAITING:
+                reason = "work_order_waiting"
+            else:
+                reason = "work_order_maintenance"
+            hold: dict[str, Any] = {
+                "work_order_id": row["work_order_id"],
+                "status": row["status"],
+                "reason": reason,
+            }
+            if recalled:
+                hold["recalled_parts"] = recalled
+            return hold
+        if recalled:
+            return {
+                "work_order_id": None,
+                "status": None,
+                "reason": "recalled_part_installed",
+                "recalled_parts": recalled,
+            }
+        return None
 
     def dispatch_hold(self, station_id: str) -> dict:
-        """Whether this station's routine dispatch is paused by a work order."""
+        """Whether this station's routine dispatch is paused, and why."""
 
         self.get_station(station_id)
         with self.db.read() as conn:
             hold = self._dispatch_block_locked(conn, station_id)
+            recalled = self._recalled_in_place_locked(conn, station_id)
         return {
             "station_id": station_id,
             "routine_dispatch_paused": hold is not None,
             "work_order_id": hold["work_order_id"] if hold else None,
             "work_order_status": hold["status"] if hold else None,
             "reason": hold["reason"] if hold else None,
+            "recalled_parts": recalled,
         }
 
     @staticmethod
@@ -1086,6 +1130,20 @@ class Scheduler:
         ).fetchall()
         for station in stations:
             sid = station["station_id"]
+            # Provisioning gate: every planned position of this order must
+            # currently hold a usable (active) stock reservation.  A
+            # reservation lapsed by a recall must be re-provisioned first.
+            unprovisioned = self._unprovisioned_positions_locked(
+                conn, order_row["work_order_id"], sid
+            )
+            if unprovisioned:
+                blockers.append(
+                    {
+                        "station_id": sid,
+                        "reason": "parts_not_provisioned",
+                        "positions": unprovisioned,
+                    }
+                )
             active = conn.execute(
                 "SELECT 1 FROM attempts a JOIN tasks t ON t.task_id = a.task_id"
                 " WHERE t.station_id = ? AND a.closed = ? AND a.lease_until_us > ? LIMIT 1",
@@ -1104,6 +1162,49 @@ class Scheduler:
                     }
                 )
         return blockers
+
+    @staticmethod
+    def _latest_reservation_state_sql() -> str:
+        # State of the newest reservation for a planned position, or ''.
+        return (
+            "COALESCE((SELECT r.state FROM part_reservations r"
+            " WHERE r.work_order_id = p.work_order_id"
+            " AND r.station_id = p.station_id AND r.position = p.position"
+            " ORDER BY r.reservation_id DESC LIMIT 1), '')"
+        )
+
+    def _unprovisioned_positions_locked(
+        self, conn, work_order_id: str, station_id: str
+    ) -> list[str]:
+        """Planned positions of this order/station without an active reservation."""
+
+        rows = conn.execute(
+            "SELECT p.position FROM work_order_parts p"
+            " WHERE p.work_order_id = ? AND p.station_id = ?"
+            f" AND {self._latest_reservation_state_sql()} != ?"
+            " ORDER BY p.position",
+            (work_order_id, station_id, RESERVATION_ACTIVE),
+        ).fetchall()
+        return [r["position"] for r in rows]
+
+    def _uninstalled_positions_locked(
+        self, conn, work_order_id: str, station_id: str
+    ) -> list[str]:
+        """Planned positions of this order/station not yet installed.
+
+        A position counts as installed exactly when its *latest* reservation
+        was consumed by an installation (state ``used``); a re-provisioned
+        position must be installed again before the station may trial.
+        """
+
+        rows = conn.execute(
+            "SELECT p.position FROM work_order_parts p"
+            " WHERE p.work_order_id = ? AND p.station_id = ?"
+            f" AND {self._latest_reservation_state_sql()} != ?"
+            " ORDER BY p.position",
+            (work_order_id, station_id, RESERVATION_USED),
+        ).fetchall()
+        return [r["position"] for r in rows]
 
     def _order_stations_locked(self, conn, order_row) -> list[dict]:
         rows = conn.execute(
@@ -1129,6 +1230,9 @@ class Scheduler:
                 (order_row["work_order_id"], row["station_id"]),
             ).fetchall()
             current = next((r for r in rounds if r["state"] == ROUND_ACTIVE), None)
+            parts = self._parts_view_locked(
+                conn, order_row["work_order_id"], row["station_id"]
+            )
             result.append(
                 {
                     "station_id": row["station_id"],
@@ -1139,6 +1243,16 @@ class Scheduler:
                     "reports": row["report_count"],
                     "current_round": self._round_json(current) if current else None,
                     "rounds": [self._round_json(r) for r in rounds],
+                    "parts": [
+                        {
+                            "position": p["position"],
+                            "batch_id": p["batch_id"],
+                            "batch_recalled": p["batch_recalled"],
+                            "state": p["state"],
+                            "serial": p["installed"]["serial"] if p["installed"] else None,
+                        }
+                        for p in parts
+                    ],
                 }
             )
         return result
@@ -1301,6 +1415,13 @@ class Scheduler:
                 "UPDATE work_orders SET status = ?, cancelled_us = ? WHERE work_order_id = ?",
                 (ORDER_CANCELLED, now_us, work_order_id),
             )
+            # Withdrawing the order releases every stock reservation it still
+            # holds; used ones stay booked as installations.
+            conn.execute(
+                "UPDATE part_reservations SET state = ?, closed_us = ?"
+                " WHERE work_order_id = ? AND state = ?",
+                (RESERVATION_RELEASED, now_us, work_order_id, RESERVATION_ACTIVE),
+            )
             row = conn.execute(
                 "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
             ).fetchone()
@@ -1389,6 +1510,9 @@ class Scheduler:
                     **self._round_json(existing),
                     **self._station_round_view_locked(conn, work_order_id, station_id),
                 }
+            # A station under parts logistics may trial only once every planned
+            # position is installed and no recalled part sits in place.
+            self._require_trial_ready_locked(conn, work_order_id, station_id)
             conn.execute(
                 "UPDATE work_order_rounds SET state = ?, decided_us = ?"
                 " WHERE work_order_id = ? AND station_id = ? AND state = ?",
@@ -1428,6 +1552,84 @@ class Scheduler:
             if station["returned_us"]
             else None,
         }
+
+    def _require_trial_ready_locked(self, conn, work_order_id: str, station_id: str) -> None:
+        """Gate a new trial round for a station.
+
+        Every position planned under this order must be installed, and no
+        recalled-batch part may still sit in place at the station.  Stations
+        with no plan and no recalled assembly pass trivially, which keeps the
+        original behaviour for stations outside parts logistics.
+        """
+
+        uninstalled = self._uninstalled_positions_locked(conn, work_order_id, station_id)
+        if uninstalled:
+            raise ApiError(
+                409,
+                "parts_not_installed",
+                "planned positions are not installed yet: " + ", ".join(uninstalled),
+                positions=uninstalled,
+            )
+        recalled = self._recalled_in_place_locked(conn, station_id)
+        if recalled:
+            raise ApiError(
+                409,
+                "recalled_part_installed",
+                "recalled parts are still in place at this station; replace them first",
+                recalled_parts=recalled,
+            )
+
+    def _invalidate_rounds_locked(
+        self,
+        conn,
+        now_us: int,
+        *,
+        station_id: str,
+        work_order_id: Optional[str] = None,
+    ) -> int:
+        """Kill the undecided trial rounds hit by a swap, plan change or recall.
+
+        An invalidated round keeps its row and its accepted reports (they
+        still replay), but accepts no new result; the crew starts a fresh
+        round.  At most one started order can hold a station at a time, so a
+        station-wide invalidation only ever hits the holding order's rounds.
+        """
+
+        if work_order_id is None:
+            cur = conn.execute(
+                "UPDATE work_order_rounds SET state = ?, decided_us = ?"
+                " WHERE station_id = ? AND state = ?",
+                (ROUND_INVALIDATED, now_us, station_id, ROUND_ACTIVE),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE work_order_rounds SET state = ?, decided_us = ?"
+                " WHERE work_order_id = ? AND station_id = ? AND state = ?",
+                (ROUND_INVALIDATED, now_us, work_order_id, station_id, ROUND_ACTIVE),
+            )
+        return cur.rowcount
+
+    def _station_needs_explicit_round_locked(
+        self, conn, work_order_id: str, station_id: str
+    ) -> bool:
+        """Stations with assembly history or provisioning must start rounds
+        explicitly; the rest keep the original report-opens-a-round shortcut."""
+
+        if (
+            conn.execute(
+                "SELECT 1 FROM installations WHERE station_id = ? LIMIT 1", (station_id,)
+            ).fetchone()
+            is not None
+        ):
+            return True
+        return (
+            conn.execute(
+                "SELECT 1 FROM work_order_parts WHERE work_order_id = ? AND station_id = ?"
+                " LIMIT 1",
+                (work_order_id, station_id),
+            ).fetchone()
+            is not None
+        )
 
     def report_trial(
         self,
@@ -1487,6 +1689,15 @@ class Scheduler:
                 " AND round_id = ?",
                 (work_order_id, station_id, round_id),
             ).fetchone()
+            if rnd is not None and rnd["state"] == ROUND_INVALIDATED:
+                # The station's assembly, this order's plan or an in-place
+                # batch's recall state changed after the round started.
+                raise ApiError(
+                    409,
+                    "round_invalidated",
+                    "this trial round was invalidated by a swap, a provisioning"
+                    " change or a recall; start a new round",
+                )
             if rnd is not None and rnd["state"] != ROUND_ACTIVE:
                 # This round already accepted its one result, or a newer round
                 # superseded it.  Its outstanding reports are dead.
@@ -1497,6 +1708,15 @@ class Scheduler:
                     " start a new round",
                 )
             if rnd is None:
+                if self._station_needs_explicit_round_locked(
+                    conn, work_order_id, station_id
+                ):
+                    raise ApiError(
+                        409,
+                        "round_start_required",
+                        "this station has assembly records or provisioning under"
+                        " this work order; start a trial round explicitly first",
+                    )
                 # A report under a fresh round identifier opens that round and
                 # supersedes the previous undecided one: reports still pending
                 # against the old round stop being admissible.
@@ -1535,6 +1755,15 @@ class Scheduler:
                     "UPDATE work_order_stations SET returned_us = ?"
                     " WHERE work_order_id = ? AND station_id = ? AND returned_us IS NULL",
                     (now_us, work_order_id, station_id),
+                )
+                # Hand-back ends the station's part of the order: any stock
+                # reservation still unused is released (defensively; the trial
+                # gate already required every planned position installed).
+                conn.execute(
+                    "UPDATE part_reservations SET state = ?, closed_us = ?"
+                    " WHERE work_order_id = ? AND station_id = ? AND state = ?",
+                    (RESERVATION_RELEASED, now_us, work_order_id, station_id,
+                     RESERVATION_ACTIVE),
                 )
                 self._maybe_complete_order_locked(conn, work_order_id, now_us)
                 station_state = "returned"
@@ -1645,6 +1874,891 @@ class Scheduler:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Sensor registry and batches
+    # ------------------------------------------------------------------
+    #
+    # A serial is registered to exactly one batch; re-registering the same
+    # serial with the same batch replays, with another batch conflicts.  Units
+    # of a recalled batch arriving later are quarantined on arrival.
+
+    def _require_batch_locked(self, conn, batch_id: str, now_us: int):
+        row = conn.execute(
+            "SELECT * FROM batches WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO batches (batch_id, first_seen_us) VALUES (?, ?)",
+                (batch_id, now_us),
+            )
+            row = conn.execute(
+                "SELECT * FROM batches WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+        return row
+
+    def _sensor_json_locked(self, conn, row) -> dict:
+        batch = conn.execute(
+            "SELECT * FROM batches WHERE batch_id = ?", (row["batch_id"],)
+        ).fetchone()
+        placement = None
+        if row["status"] == SENSOR_INSTALLED:
+            slot = conn.execute(
+                "SELECT station_id, position FROM assembly WHERE serial = ?",
+                (row["serial"],),
+            ).fetchone()
+            if slot is not None:
+                placement = {
+                    "station_id": slot["station_id"],
+                    "position": slot["position"],
+                }
+        return {
+            "serial": row["serial"],
+            "batch_id": row["batch_id"],
+            "status": row["status"],
+            "batch_recalled": batch is not None and batch["recalled_us"] is not None,
+            "registered_at": iso_utc(from_us(row["registered_us"])),
+            "placement": placement,
+        }
+
+    def register_sensor(self, serial: str, batch_id: str) -> dict:
+        if not serial:
+            raise ApiError(400, "missing_serial", "serial is required")
+        if not batch_id:
+            raise ApiError(400, "missing_batch_id", "batch_id is required")
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM sensors WHERE serial = ?", (serial,)
+            ).fetchone()
+            if row is not None:
+                if row["batch_id"] != batch_id:
+                    raise ApiError(
+                        409,
+                        "serial_batch_conflict",
+                        f"serial {serial!r} is already registered to batch"
+                        f" {row['batch_id']!r}",
+                    )
+                return {"replayed": True, **self._sensor_json_locked(conn, row)}
+            batch = self._require_batch_locked(conn, batch_id, now_us)
+            status = (
+                SENSOR_QUARANTINED
+                if batch["recalled_us"] is not None
+                else SENSOR_IN_STOCK
+            )
+            conn.execute(
+                "INSERT INTO sensors (serial, batch_id, status, registered_us)"
+                " VALUES (?, ?, ?, ?)",
+                (serial, batch_id, status, now_us),
+            )
+            row = conn.execute(
+                "SELECT * FROM sensors WHERE serial = ?", (serial,)
+            ).fetchone()
+            return {"replayed": False, **self._sensor_json_locked(conn, row)}
+
+    def get_sensor(self, serial: str) -> dict:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM sensors WHERE serial = ?", (serial,)
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "unknown_serial", f"sensor {serial!r} not found")
+            return self._sensor_json_locked(conn, row)
+
+    def list_sensors(
+        self, batch_id: Optional[str] = None, status: Optional[str] = None
+    ) -> list[dict]:
+        if status is not None and status not in SENSOR_STATUSES:
+            raise ApiError(
+                400, "invalid_status", f"status must be one of {', '.join(SENSOR_STATUSES)}"
+            )
+        sql = "SELECT * FROM sensors"
+        args: list[Any] = []
+        clauses = []
+        if batch_id is not None:
+            clauses.append("batch_id = ?")
+            args.append(batch_id)
+        if status is not None:
+            clauses.append("status = ?")
+            args.append(status)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY batch_id, serial"
+        with self.db.read() as conn:
+            rows = conn.execute(sql, args).fetchall()
+            return [self._sensor_json_locked(conn, r) for r in rows]
+
+    def list_batches(self) -> list[dict]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM batches ORDER BY batch_id").fetchall()
+            result = []
+            for b in rows:
+                counts = {s: 0 for s in SENSOR_STATUSES}
+                for r in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM sensors WHERE batch_id = ?"
+                    " GROUP BY status",
+                    (b["batch_id"],),
+                ).fetchall():
+                    counts[r["status"]] = r["n"]
+                reserved = conn.execute(
+                    "SELECT COUNT(*) AS n FROM part_reservations"
+                    " WHERE batch_id = ? AND state = ?",
+                    (b["batch_id"], RESERVATION_ACTIVE),
+                ).fetchone()["n"]
+                result.append(
+                    {
+                        "batch_id": b["batch_id"],
+                        "recalled": b["recalled_us"] is not None,
+                        "recalled_at": iso_utc(from_us(b["recalled_us"]))
+                        if b["recalled_us"]
+                        else None,
+                        "recall_reason": b["recall_reason"],
+                        "in_stock": counts[SENSOR_IN_STOCK],
+                        "installed": counts[SENSOR_INSTALLED],
+                        "quarantined": counts[SENSOR_QUARANTINED],
+                        "active_reservations": reserved,
+                    }
+                )
+            return result
+
+    # ------------------------------------------------------------------
+    # Provisioning (备料): plan positions and reserve stock quota
+    # ------------------------------------------------------------------
+    #
+    # One application lists (station, position, batch) items for a work order.
+    # Every *new* or *batch-changed* requirement takes one unit of in-stock
+    # quota of its batch; the whole application is validated first, so either
+    # every listed position is satisfied or the previous plan and reservations
+    # stand untouched.  Re-requesting the current batch of a position whose
+    # reservation is still active is a no-op; re-requesting it after the
+    # reservation was consumed re-provisions the position (a new requirement).
+
+    def _parts_view_locked(
+        self, conn, work_order_id: str, station_id: Optional[str] = None
+    ) -> list[dict]:
+        sql = "SELECT * FROM work_order_parts WHERE work_order_id = ?"
+        args: list[Any] = [work_order_id]
+        if station_id is not None:
+            sql += " AND station_id = ?"
+            args.append(station_id)
+        sql += " ORDER BY station_id, position"
+        return [
+            self._part_json_locked(conn, row)
+            for row in conn.execute(sql, args).fetchall()
+        ]
+
+    def _part_json_locked(self, conn, part) -> dict:
+        reservations = conn.execute(
+            "SELECT * FROM part_reservations WHERE work_order_id = ? AND station_id = ?"
+            " AND position = ? ORDER BY reservation_id",
+            (part["work_order_id"], part["station_id"], part["position"]),
+        ).fetchall()
+        latest = reservations[-1] if reservations else None
+        if latest is not None and latest["state"] == RESERVATION_ACTIVE:
+            state = "provisioned"
+        elif latest is not None and latest["state"] == RESERVATION_USED:
+            state = "installed"
+        else:
+            state = "awaiting_provisioning"
+        installed = None
+        if latest is not None and latest["state"] == RESERVATION_USED:
+            inst = conn.execute(
+                "SELECT * FROM installations WHERE reservation_id = ?",
+                (latest["reservation_id"],),
+            ).fetchone()
+            if inst is not None:
+                installed = {
+                    "serial": inst["new_serial"],
+                    "installed_at": iso_utc(from_us(inst["installed_us"])),
+                    "request_id": inst["request_id"],
+                }
+        batch = conn.execute(
+            "SELECT recalled_us FROM batches WHERE batch_id = ?", (part["batch_id"],)
+        ).fetchone()
+        return {
+            "work_order_id": part["work_order_id"],
+            "station_id": part["station_id"],
+            "position": part["position"],
+            "batch_id": part["batch_id"],
+            "batch_recalled": batch is not None and batch["recalled_us"] is not None,
+            "state": state,
+            "installed": installed,
+            "reservations": [
+                {
+                    "reservation_id": r["reservation_id"],
+                    "batch_id": r["batch_id"],
+                    "state": r["state"],
+                    "request_id": r["request_id"],
+                    "created_at": iso_utc(from_us(r["created_us"])),
+                    "closed_at": iso_utc(from_us(r["closed_us"]))
+                    if r["closed_us"]
+                    else None,
+                }
+                for r in reservations
+            ],
+        }
+
+    def list_work_order_parts(
+        self, work_order_id: str, station_id: Optional[str] = None
+    ) -> list[dict]:
+        self.get_work_order(work_order_id)
+        with self.db.read() as conn:
+            return self._parts_view_locked(conn, work_order_id, station_id)
+
+    def provision_parts(
+        self, work_order_id: str, request_id: str, items: list[dict[str, Any]]
+    ) -> dict:
+        if not request_id:
+            raise ApiError(400, "missing_request_id", "request_id is required")
+        if not items:
+            raise ApiError(400, "missing_items", "at least one item is required")
+        normalized: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in items:
+            station_id = str(item.get("station_id") or "")
+            position = str(item.get("position") or "")
+            batch_id = str(item.get("batch_id") or "")
+            if not station_id or not position or not batch_id:
+                raise ApiError(
+                    400,
+                    "invalid_item",
+                    "each item needs a non-empty station_id, position and batch_id",
+                )
+            key = (station_id, position)
+            if key in seen:
+                raise ApiError(
+                    400,
+                    "duplicate_position",
+                    f"position {position!r} on station {station_id!r} is listed twice",
+                )
+            seen.add(key)
+            normalized.append(
+                {"station_id": station_id, "position": position, "batch_id": batch_id}
+            )
+        normalized.sort(key=lambda i: (i["station_id"], i["position"]))
+        request_fingerprint = fingerprint(
+            {"work_order_id": work_order_id, "items": normalized}
+        )
+        now_us = to_us(self.now())
+
+        with self.db.write() as conn:
+            previous = conn.execute(
+                "SELECT * FROM part_requests WHERE request_id = ?", (request_id,)
+            ).fetchone()
+            if previous is not None:
+                if previous["fingerprint"] != request_fingerprint:
+                    raise ApiError(
+                        409,
+                        "request_id_conflict",
+                        "request_id was already used with different request content",
+                    )
+                return {"replayed": True, **json.loads(previous["response_json"])}
+
+            order = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            if order is None:
+                raise ApiError(
+                    404, "unknown_work_order", f"work order {work_order_id!r} not found"
+                )
+            if order["status"] == ORDER_CANCELLED:
+                raise ApiError(409, "work_order_cancelled", "work order was cancelled")
+            if order["status"] == ORDER_COMPLETED:
+                raise ApiError(
+                    409, "work_order_completed", "work order is already completed"
+                )
+            # Provisioning is open to every station of the order that has not
+            # been handed back, before or after the group start.
+            for item in normalized:
+                srow = conn.execute(
+                    "SELECT * FROM work_order_stations WHERE work_order_id = ?"
+                    " AND station_id = ?",
+                    (work_order_id, item["station_id"]),
+                ).fetchone()
+                if srow is None:
+                    raise ApiError(
+                        404,
+                        "station_not_in_order",
+                        f"station {item['station_id']!r} is not part of work order"
+                        f" {work_order_id!r}",
+                    )
+                if srow["returned_us"] is not None:
+                    raise ApiError(
+                        409,
+                        "station_returned",
+                        f"station {item['station_id']!r} has already been handed back",
+                    )
+
+            # Plan the changes without applying them; the whole application is
+            # validated against stock before anything moves.
+            applied: list[dict[str, Any]] = []
+            takes: dict[str, int] = {}
+            releases: dict[str, int] = {}
+            for item in normalized:
+                plan = conn.execute(
+                    "SELECT * FROM work_order_parts WHERE work_order_id = ?"
+                    " AND station_id = ? AND position = ?",
+                    (work_order_id, item["station_id"], item["position"]),
+                ).fetchone()
+                active = conn.execute(
+                    "SELECT * FROM part_reservations WHERE work_order_id = ?"
+                    " AND station_id = ? AND position = ? AND state = ?",
+                    (
+                        work_order_id,
+                        item["station_id"],
+                        item["position"],
+                        RESERVATION_ACTIVE,
+                    ),
+                ).fetchone()
+                old_batch = plan["batch_id"] if plan is not None else None
+                change: Optional[str] = None
+                release_id: Optional[int] = None
+                if plan is None:
+                    change = "created"
+                elif old_batch != item["batch_id"]:
+                    change = "batch_changed"
+                    if active is not None:
+                        release_id = active["reservation_id"]
+                        releases[old_batch] = releases.get(old_batch, 0) + 1
+                elif active is None:
+                    # Same batch, but the previous reservation was consumed
+                    # (or lapsed): a fresh requirement for the same position.
+                    change = "reprovisioned"
+                if change is None:
+                    applied.append(
+                        {
+                            **item,
+                            "change": "unchanged",
+                            "old_batch_id": old_batch,
+                            "reservation_id": active["reservation_id"],
+                        }
+                    )
+                    continue
+                takes[item["batch_id"]] = takes.get(item["batch_id"], 0) + 1
+                applied.append(
+                    {
+                        **item,
+                        "change": change,
+                        "old_batch_id": old_batch,
+                        "reservation_id": None,
+                        "_release": release_id,
+                    }
+                )
+
+            # Stock check per batch: usable in-stock units minus the quota
+            # already reserved.  Net changes (a swap of two batches between
+            # two positions) only need the difference.
+            shortages = []
+            for batch_id, count in sorted(takes.items()):
+                net = count - releases.get(batch_id, 0)
+                if net <= 0:
+                    continue
+                usable = conn.execute(
+                    "SELECT COUNT(*) AS n FROM sensors WHERE batch_id = ? AND status = ?",
+                    (batch_id, SENSOR_IN_STOCK),
+                ).fetchone()["n"]
+                reserved = conn.execute(
+                    "SELECT COUNT(*) AS n FROM part_reservations"
+                    " WHERE batch_id = ? AND state = ?",
+                    (batch_id, RESERVATION_ACTIVE),
+                ).fetchone()["n"]
+                available = usable - reserved
+                if available < net:
+                    shortages.append(
+                        {
+                            "batch_id": batch_id,
+                            "available": max(available, 0),
+                            "required": net,
+                        }
+                    )
+            if shortages:
+                raise ApiError(
+                    409,
+                    "insufficient_stock",
+                    "not enough usable in-stock sensors to satisfy the application;"
+                    " the previous plan and reservations stand unchanged",
+                    shortages=shortages,
+                )
+
+            for entry in applied:
+                if entry["change"] == "unchanged":
+                    continue
+                if entry["_release"] is not None:
+                    conn.execute(
+                        "UPDATE part_reservations SET state = ?, closed_us = ?"
+                        " WHERE reservation_id = ?",
+                        (RESERVATION_RELEASED, now_us, entry["_release"]),
+                    )
+                cur = conn.execute(
+                    "INSERT INTO part_reservations (work_order_id, station_id, position,"
+                    " batch_id, state, request_id, created_us)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        work_order_id,
+                        entry["station_id"],
+                        entry["position"],
+                        entry["batch_id"],
+                        RESERVATION_ACTIVE,
+                        request_id,
+                        now_us,
+                    ),
+                )
+                entry["reservation_id"] = int(cur.lastrowid)
+                conn.execute(
+                    "INSERT INTO work_order_parts (work_order_id, station_id, position,"
+                    " batch_id, created_us, updated_us) VALUES (?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT (work_order_id, station_id, position)"
+                    " DO UPDATE SET batch_id = excluded.batch_id,"
+                    " updated_us = excluded.updated_us",
+                    (
+                        work_order_id,
+                        entry["station_id"],
+                        entry["position"],
+                        entry["batch_id"],
+                        now_us,
+                        now_us,
+                    ),
+                )
+                # Changing this order's plan kills the station's undecided
+                # trial rounds for this order.
+                self._invalidate_rounds_locked(
+                    conn, now_us, station_id=entry["station_id"], work_order_id=work_order_id
+                )
+            for entry in applied:
+                entry.pop("_release", None)
+
+            response = {
+                "request_id": request_id,
+                "work_order_id": work_order_id,
+                "applied": applied,
+                "parts": self._parts_view_locked(conn, work_order_id),
+            }
+            conn.execute(
+                "INSERT INTO part_requests (request_id, fingerprint, work_order_id,"
+                " response_json, created_us) VALUES (?, ?, ?, ?, ?)",
+                (
+                    request_id,
+                    request_fingerprint,
+                    work_order_id,
+                    json.dumps(response, sort_keys=True),
+                    now_us,
+                ),
+            )
+            return {"replayed": False, **response}
+
+    # ------------------------------------------------------------------
+    # Installation (换装): swap a physical unit against a reservation
+    # ------------------------------------------------------------------
+
+    def _installation_json(self, row) -> dict:
+        return {
+            "install_seq": row["install_seq"],
+            "request_id": row["request_id"],
+            "work_order_id": row["work_order_id"],
+            "station_id": row["station_id"],
+            "position": row["position"],
+            "batch_id": row["batch_id"],
+            "old_serial": row["old_serial"],
+            "new_serial": row["new_serial"],
+            "installed_at": iso_utc(from_us(row["installed_us"])),
+        }
+
+    def install_part(
+        self,
+        work_order_id: str,
+        request_id: str,
+        station_id: str,
+        position: str,
+        serial: str,
+    ) -> dict:
+        if not request_id:
+            raise ApiError(400, "missing_request_id", "request_id is required")
+        if not position:
+            raise ApiError(400, "missing_position", "position is required")
+        if not serial:
+            raise ApiError(400, "missing_serial", "serial is required")
+        request_fingerprint = fingerprint(
+            {
+                "work_order_id": work_order_id,
+                "station_id": station_id,
+                "position": position,
+                "serial": serial,
+            }
+        )
+        now_us = to_us(self.now())
+
+        with self.db.write() as conn:
+            previous = conn.execute(
+                "SELECT * FROM installations WHERE request_id = ?", (request_id,)
+            ).fetchone()
+            if previous is not None:
+                if previous["fingerprint"] != request_fingerprint:
+                    raise ApiError(
+                        409,
+                        "request_id_conflict",
+                        "request_id was already used with different request content",
+                    )
+                return {"replayed": True, **json.loads(previous["response_json"])}
+
+            order = conn.execute(
+                "SELECT * FROM work_orders WHERE work_order_id = ?", (work_order_id,)
+            ).fetchone()
+            if order is None:
+                raise ApiError(
+                    404, "unknown_work_order", f"work order {work_order_id!r} not found"
+                )
+            if order["status"] == ORDER_CANCELLED:
+                raise ApiError(409, "work_order_cancelled", "work order was cancelled")
+            if order["status"] == ORDER_WAITING:
+                raise ApiError(
+                    409, "work_order_not_started", "work order has not started yet"
+                )
+            srow = conn.execute(
+                "SELECT * FROM work_order_stations WHERE work_order_id = ?"
+                " AND station_id = ?",
+                (work_order_id, station_id),
+            ).fetchone()
+            if srow is None:
+                raise ApiError(
+                    404,
+                    "station_not_in_order",
+                    f"station {station_id!r} is not part of work order {work_order_id!r}",
+                )
+            if srow["returned_us"] is not None:
+                raise ApiError(
+                    409, "station_returned", "station has already been handed back"
+                )
+            plan = conn.execute(
+                "SELECT * FROM work_order_parts WHERE work_order_id = ?"
+                " AND station_id = ? AND position = ?",
+                (work_order_id, station_id, position),
+            ).fetchone()
+            if plan is None:
+                raise ApiError(
+                    404,
+                    "position_not_planned",
+                    f"no provisioning plan for position {position!r} on station"
+                    f" {station_id!r} in work order {work_order_id!r}",
+                )
+            reservation = conn.execute(
+                "SELECT * FROM part_reservations WHERE work_order_id = ?"
+                " AND station_id = ? AND position = ? AND state = ?",
+                (work_order_id, station_id, position, RESERVATION_ACTIVE),
+            ).fetchone()
+            if reservation is None:
+                raise ApiError(
+                    409,
+                    "position_not_provisioned",
+                    "this position has no usable stock reservation (consumed or"
+                    " lapsed); provision it again before installing",
+                )
+            sensor = conn.execute(
+                "SELECT * FROM sensors WHERE serial = ?", (serial,)
+            ).fetchone()
+            if sensor is None:
+                raise ApiError(404, "unknown_serial", f"sensor {serial!r} not found")
+            if sensor["batch_id"] != plan["batch_id"]:
+                raise ApiError(
+                    409,
+                    "batch_mismatch",
+                    f"serial {serial!r} belongs to batch {sensor['batch_id']!r},"
+                    f" but the plan requires batch {plan['batch_id']!r}",
+                )
+            if sensor["status"] == SENSOR_INSTALLED:
+                raise ApiError(
+                    409,
+                    "serial_already_installed",
+                    f"serial {serial!r} is already installed; one serial cannot"
+                    " sit in two places",
+                )
+            if sensor["status"] == SENSOR_QUARANTINED:
+                raise ApiError(
+                    409,
+                    "serial_quarantined",
+                    f"serial {serial!r} is quarantined (recalled batch) and can"
+                    " never be installed",
+                )
+
+            # Swap the physical unit: the old one returns to stock, or to
+            # quarantine when its batch is recalled.
+            old = conn.execute(
+                "SELECT * FROM assembly WHERE station_id = ? AND position = ?",
+                (station_id, position),
+            ).fetchone()
+            old_serial = None
+            old_disposition = None
+            if old is not None:
+                old_serial = old["serial"]
+                old_batch = conn.execute(
+                    "SELECT * FROM batches WHERE batch_id = ?", (old["batch_id"],)
+                ).fetchone()
+                if old_batch is not None and old_batch["recalled_us"] is not None:
+                    old_status = SENSOR_QUARANTINED
+                    old_disposition = "quarantined"
+                else:
+                    old_status = SENSOR_IN_STOCK
+                    old_disposition = "returned_to_stock"
+                conn.execute(
+                    "UPDATE sensors SET status = ? WHERE serial = ?",
+                    (old_status, old_serial),
+                )
+                conn.execute(
+                    "DELETE FROM assembly WHERE station_id = ? AND position = ?",
+                    (station_id, position),
+                )
+
+            conn.execute(
+                "UPDATE part_reservations SET state = ?, closed_us = ?"
+                " WHERE reservation_id = ?",
+                (RESERVATION_USED, now_us, reservation["reservation_id"]),
+            )
+            conn.execute(
+                "UPDATE sensors SET status = ? WHERE serial = ?",
+                (SENSOR_INSTALLED, serial),
+            )
+            # A swap at the station kills its undecided trial rounds.
+            invalidated = self._invalidate_rounds_locked(
+                conn, now_us, station_id=station_id
+            )
+            cur = conn.execute(
+                "INSERT INTO installations (request_id, fingerprint, work_order_id,"
+                " station_id, position, batch_id, reservation_id, old_serial,"
+                " new_serial, installed_us, response_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+                (
+                    request_id,
+                    request_fingerprint,
+                    work_order_id,
+                    station_id,
+                    position,
+                    plan["batch_id"],
+                    reservation["reservation_id"],
+                    old_serial,
+                    serial,
+                    now_us,
+                ),
+            )
+            install_seq = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO assembly (station_id, position, serial, batch_id,"
+                " install_seq, installed_us) VALUES (?, ?, ?, ?, ?, ?)",
+                (station_id, position, serial, plan["batch_id"], install_seq, now_us),
+            )
+            response = {
+                "request_id": request_id,
+                "install_seq": install_seq,
+                "work_order_id": work_order_id,
+                "station_id": station_id,
+                "position": position,
+                "batch_id": plan["batch_id"],
+                "reservation_id": reservation["reservation_id"],
+                "old_serial": old_serial,
+                "new_serial": serial,
+                "old_serial_disposition": old_disposition,
+                "installed_at": iso_utc(from_us(now_us)),
+                "invalidated_rounds": invalidated,
+            }
+            conn.execute(
+                "UPDATE installations SET response_json = ? WHERE install_seq = ?",
+                (json.dumps(response, sort_keys=True), install_seq),
+            )
+            return {"replayed": False, **response}
+
+    # ------------------------------------------------------------------
+    # Assembly views
+    # ------------------------------------------------------------------
+
+    def _assembly_json_locked(self, conn, row) -> dict:
+        inst = conn.execute(
+            "SELECT work_order_id, request_id FROM installations WHERE install_seq = ?",
+            (row["install_seq"],),
+        ).fetchone()
+        batch = conn.execute(
+            "SELECT recalled_us FROM batches WHERE batch_id = ?", (row["batch_id"],)
+        ).fetchone()
+        return {
+            "station_id": row["station_id"],
+            "position": row["position"],
+            "serial": row["serial"],
+            "batch_id": row["batch_id"],
+            "batch_recalled": batch is not None and batch["recalled_us"] is not None,
+            "installed_at": iso_utc(from_us(row["installed_us"])),
+            "work_order_id": inst["work_order_id"] if inst else None,
+            "request_id": inst["request_id"] if inst else None,
+        }
+
+    def get_assembly(self, station_id: str) -> dict:
+        """The serial currently sitting in each position of the station."""
+
+        self.get_station(station_id)
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM assembly WHERE station_id = ? ORDER BY position",
+                (station_id,),
+            ).fetchall()
+            assembly = [self._assembly_json_locked(conn, r) for r in rows]
+        return {
+            "station_id": station_id,
+            "assembly": assembly,
+            "recalled_in_place": [e for e in assembly if e["batch_recalled"]],
+        }
+
+    def list_installations(self, station_id: str) -> list[dict]:
+        """Every swap ever performed at the station, oldest first."""
+
+        self.get_station(station_id)
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM installations WHERE station_id = ? ORDER BY install_seq",
+                (station_id,),
+            ).fetchall()
+        return [self._installation_json(r) for r in rows]
+
+    def list_work_order_installations(self, work_order_id: str) -> list[dict]:
+        self.get_work_order(work_order_id)
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM installations WHERE work_order_id = ? ORDER BY install_seq",
+                (work_order_id,),
+            ).fetchall()
+        return [self._installation_json(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Batch recalls
+    # ------------------------------------------------------------------
+    #
+    # A recall takes effect in one transaction: in-stock units of the batch
+    # are quarantined (later arrivals are quarantined at registration), unused
+    # reservations of the batch lapse (other batches keep theirs), and
+    # installed units stay in place — they are listed by the impact query and
+    # hold their station's routine dispatch until swapped out.
+
+    def _recall_json_locked(self, conn, batch_id: str) -> dict:
+        batch = conn.execute(
+            "SELECT * FROM batches WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        in_place = [
+            self._assembly_json_locked(conn, row)
+            for row in conn.execute(
+                "SELECT * FROM assembly WHERE batch_id = ? ORDER BY station_id, position",
+                (batch_id,),
+            ).fetchall()
+        ]
+        return {
+            "batch_id": batch_id,
+            "recalled": batch["recalled_us"] is not None,
+            "recalled_at": iso_utc(from_us(batch["recalled_us"]))
+            if batch["recalled_us"]
+            else None,
+            "reason": batch["recall_reason"],
+            "in_place": in_place,
+        }
+
+    def recall_batch(self, batch_id: str, reason: Optional[str] = None) -> dict:
+        if not batch_id:
+            raise ApiError(400, "missing_batch_id", "batch_id is required")
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            batch = self._require_batch_locked(conn, batch_id, now_us)
+            if batch["recalled_us"] is not None:
+                effects = (
+                    json.loads(batch["recall_effects_json"])
+                    if batch["recall_effects_json"]
+                    else {}
+                )
+                return {"replayed": True, **self._recall_json_locked(conn, batch_id), **effects}
+
+            conn.execute(
+                "UPDATE batches SET recalled_us = ?, recall_reason = ? WHERE batch_id = ?",
+                (now_us, reason, batch_id),
+            )
+            cur = conn.execute(
+                "UPDATE sensors SET status = ? WHERE batch_id = ? AND status = ?",
+                (SENSOR_QUARANTINED, batch_id, SENSOR_IN_STOCK),
+            )
+            quarantined = cur.rowcount
+            cur = conn.execute(
+                "UPDATE part_reservations SET state = ?, closed_us = ?"
+                " WHERE batch_id = ? AND state = ?",
+                (RESERVATION_LAPSED, now_us, batch_id, RESERVATION_ACTIVE),
+            )
+            lapsed = cur.rowcount
+            # Installed units stay in place; their stations' undecided trial
+            # rounds are invalidated because an in-place batch was recalled.
+            stations = {
+                row["station_id"]
+                for row in conn.execute(
+                    "SELECT station_id FROM assembly WHERE batch_id = ?", (batch_id,)
+                ).fetchall()
+            }
+            invalidated = 0
+            for sid in stations:
+                invalidated += self._invalidate_rounds_locked(conn, now_us, station_id=sid)
+            effects = {
+                "quarantined_sensors": quarantined,
+                "lapsed_reservations": lapsed,
+                "invalidated_rounds": invalidated,
+            }
+            conn.execute(
+                "UPDATE batches SET recall_effects_json = ? WHERE batch_id = ?",
+                (json.dumps(effects, sort_keys=True), batch_id),
+            )
+            return {
+                "replayed": False,
+                **self._recall_json_locked(conn, batch_id),
+                **effects,
+            }
+
+    def list_recalls(self) -> list[dict]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM batches WHERE recalled_us IS NOT NULL"
+                " ORDER BY recalled_us, batch_id"
+            ).fetchall()
+        return [
+            {
+                "batch_id": r["batch_id"],
+                "recalled_at": iso_utc(from_us(r["recalled_us"])),
+                "reason": r["recall_reason"],
+            }
+            for r in rows
+        ]
+
+    def recall_impact(self, batch_id: str) -> dict:
+        """Stations and positions still carrying the batch, however long ago
+        the installing work order closed, plus current stock/reservation
+        counts."""
+
+        with self.db.read() as conn:
+            batch = conn.execute(
+                "SELECT * FROM batches WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            if batch is None:
+                raise ApiError(404, "unknown_batch", f"batch {batch_id!r} not found")
+            impact = self._recall_json_locked(conn, batch_id)
+            for entry in impact["in_place"]:
+                if entry["work_order_id"] is not None:
+                    order = conn.execute(
+                        "SELECT status FROM work_orders WHERE work_order_id = ?",
+                        (entry["work_order_id"],),
+                    ).fetchone()
+                    entry["work_order_status"] = order["status"] if order else None
+                else:
+                    entry["work_order_status"] = None
+            counts = {s: 0 for s in SENSOR_STATUSES}
+            for r in conn.execute(
+                "SELECT status, COUNT(*) AS n FROM sensors WHERE batch_id = ?"
+                " GROUP BY status",
+                (batch_id,),
+            ).fetchall():
+                counts[r["status"]] = r["n"]
+            impact["sensors"] = counts
+            impact["active_reservations"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM part_reservations WHERE batch_id = ?"
+                " AND state = ?",
+                (batch_id, RESERVATION_ACTIVE),
+            ).fetchone()["n"]
+            return impact
 
     # ------------------------------------------------------------------
     # Report delivery to duty desks
