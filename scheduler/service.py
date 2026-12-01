@@ -65,6 +65,13 @@ TRIAL_QUALIFIED = "qualified"
 TRIAL_FAILED = "failed"
 TRIAL_OUTCOMES = (TRIAL_QUALIFIED, TRIAL_FAILED)
 
+# Report delivery to duty desks
+DELIVERY_ROUTINE = "routine_self_check"
+DELIVERY_TRIAL = "maintenance_trial"
+DELIVERY_CATEGORIES = (DELIVERY_ROUTINE, DELIVERY_TRIAL)
+DELIVERY_PENDING = "pending"
+DELIVERY_SIGNED = "signed"
+
 
 class ApiError(Exception):
     """A domain error rendered as a JSON HTTP response."""
@@ -873,6 +880,25 @@ class Scheduler:
                     now_us,
                 ),
             )
+            self._enqueue_delivery_locked(
+                conn,
+                station_id=station_id,
+                category=DELIVERY_ROUTINE,
+                report_id=report_id,
+                adopted_us=now_us,
+                payload={
+                    "category": DELIVERY_ROUTINE,
+                    "station_id": station_id,
+                    "check_id": task["check_id"],
+                    "task_id": task_id,
+                    "occurrence_no": task["slot"] + 1,
+                    "local_date": task["local_date"],
+                    "attempt_no": attempt["attempt_no"],
+                    "report_id": report_id,
+                    "accepted_at": response["accepted_at"],
+                    "result": result,
+                },
+            )
             return {"replayed": False, **response}
 
     # ------------------------------------------------------------------
@@ -1564,6 +1590,24 @@ class Scheduler:
                     now_us,
                 ),
             )
+            self._enqueue_delivery_locked(
+                conn,
+                station_id=station_id,
+                category=DELIVERY_TRIAL,
+                report_id=report_id,
+                adopted_us=now_us,
+                payload={
+                    "category": DELIVERY_TRIAL,
+                    "station_id": station_id,
+                    "work_order_id": work_order_id,
+                    "round_id": round_id,
+                    "round_no": rnd["round_no"],
+                    "report_id": report_id,
+                    "outcome": outcome,
+                    "accepted_at": response["accepted_at"],
+                    "result": result,
+                },
+            )
             return {"replayed": False, **response}
 
     def _maybe_complete_order_locked(self, conn, work_order_id: str, now_us: int) -> None:
@@ -1601,3 +1645,537 @@ class Scheduler:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Report delivery to duty desks
+    # ------------------------------------------------------------------
+    #
+    # Delivery is *enqueue-at-adoption*: the notification row is written in the
+    # same BEGIN IMMEDIATE transaction that accepts the routine or trial
+    # report, so once the report is in the ledger its delivery survives a
+    # process exit.  Replayed reports never enqueue again (their previous
+    # acceptance already did or did not, according to enablement at that time),
+    # and reports accepted before delivery was enabled never enqueue later.
+    #
+    # Per station notifications are delivered strictly in adoption order (seq);
+    # only the oldest unsigned one may be in flight.  Every assignment snapshot
+    # carries (desk_epoch, assignment_seq).  A handover or desk change bumps
+    # assignment_seq on the pending rows, so a response to a request issued
+    # before the change can never sign them afterwards -- even when the desk
+    # address is changed back to the same URL.
+
+    def _enqueue_delivery_locked(
+        self,
+        conn,
+        *,
+        station_id: str,
+        category: str,
+        report_id: str,
+        adopted_us: int,
+        payload: dict[str, Any],
+    ) -> None:
+        config = conn.execute(
+            "SELECT * FROM delivery_config WHERE station_id = ?", (station_id,)
+        ).fetchone()
+        if config is None or config["enabled_us"] is None:
+            return
+        if conn.execute(
+            "SELECT 1 FROM delivery_notifications WHERE station_id = ?"
+            " AND category = ? AND report_id = ?",
+            (station_id, category, report_id),
+        ).fetchone():
+            return
+        notification_id = f"deliv-{secrets.token_hex(12)}"
+        conn.execute(
+            "INSERT INTO delivery_notifications (notification_id, station_id, category,"
+            " report_id, payload_json, adopted_us, desk_epoch, desk_id, desk_url,"
+            " assignment_seq, assigned_us, status, attempts, next_retry_wall_us)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, NULL)",
+            (
+                notification_id,
+                station_id,
+                category,
+                report_id,
+                json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                adopted_us,
+                config["handover_seq"],
+                config["desk_id"],
+                config["desk_url"],
+                adopted_us,
+                DELIVERY_PENDING,
+            ),
+        )
+
+    def _delivery_config_locked(self, conn, station_id: str) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT * FROM delivery_config WHERE station_id = ?", (station_id,)
+        ).fetchone()
+        if row is None:
+            return {
+                "station_id": station_id,
+                "delivery_enabled": False,
+                "desk_id": None,
+                "desk_url": None,
+                "handover_seq": 0,
+                "updated_at": None,
+            }
+        return {
+            "station_id": station_id,
+            "delivery_enabled": row["enabled_us"] is not None,
+            "desk_id": row["desk_id"],
+            "desk_url": row["desk_url"],
+            "handover_seq": row["handover_seq"],
+            "updated_at": iso_utc(from_us(row["updated_us"]))
+            if row["updated_us"]
+            else None,
+        }
+
+    def _require_delivery_row_locked(self, conn, station_id: str) -> Any:
+        row = conn.execute(
+            "SELECT * FROM delivery_config WHERE station_id = ?", (station_id,)
+        ).fetchone()
+        if row is None or row["enabled_us"] is None:
+            raise ApiError(
+                409,
+                "delivery_not_enabled",
+                f"report delivery is not enabled for station {station_id!r}",
+            )
+        return row
+
+    def _notification_json(self, row) -> dict[str, Any]:
+        return {
+            "notification_id": row["notification_id"],
+            "station_id": row["station_id"],
+            "category": row["category"],
+            "report_id": row["report_id"],
+            "status": row["status"],
+            "adopted_at": iso_utc(from_us(row["adopted_us"]))
+            if row["adopted_us"]
+            else None,
+            "desk_epoch": row["desk_epoch"],
+            "assignment_seq": row["assignment_seq"],
+            "assigned_desk": (
+                {"desk_id": row["desk_id"], "desk_url": row["desk_url"]}
+                if row["status"] == DELIVERY_PENDING
+                else {
+                    "desk_id": row["signed_desk_id"],
+                    "desk_url": row["signed_desk_url"],
+                }
+            ),
+            "signed_at": iso_utc(from_us(row["signed_us"]))
+            if row["signed_us"]
+            else None,
+            "payload": json.loads(row["payload_json"]),
+            "attempts": row["attempts"],
+            "last_error": row["last_error"],
+        }
+
+    def configure_delivery(
+        self,
+        station_id: str,
+        enabled: Optional[bool] = None,
+        desk_id: Optional[str] = None,
+        desk_url: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Enable/disable delivery and set the station's desk address.
+
+        Enabling is the cut-in point: only reports adopted afterwards enqueue.
+        Changing the desk on a station with pending notifications re-assigns
+        them as of now (and bumps assignment_seq), so late responses to older
+        requests are ignored.
+        """
+
+        self.get_station(station_id)
+        if enabled is None:
+            enabled = desk_url is not None
+        if desk_url is not None and not desk_url.startswith(("http://", "https://")):
+            raise ApiError(400, "invalid_desk_url", "desk_url must be an http(s) URL")
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM delivery_config WHERE station_id = ?", (station_id,)
+            ).fetchone()
+            was_enabled = row is not None and row["enabled_us"] is not None
+            new_desk_id = desk_id if desk_id is not None else (row["desk_id"] if row else None)
+            new_desk_url = desk_url if desk_url is not None else (row["desk_url"] if row else None)
+            handover_seq = row["handover_seq"] if row else 0
+            enabled_us = None
+            if enabled:
+                enabled_us = row["enabled_us"] if was_enabled else now_us
+
+            if row is None:
+                conn.execute(
+                    "INSERT INTO delivery_config (station_id, enabled_us, desk_id,"
+                    " desk_url, handover_seq, updated_us) VALUES (?, ?, ?, ?, ?, ?)",
+                    (station_id, enabled_us, new_desk_id, new_desk_url, handover_seq, now_us),
+                )
+            else:
+                conn.execute(
+                    "UPDATE delivery_config SET enabled_us = ?, desk_id = ?, desk_url = ?,"
+                    " handover_seq = ?, updated_us = ? WHERE station_id = ?",
+                    (enabled_us, new_desk_id, new_desk_url, handover_seq, now_us, station_id),
+                )
+
+            if enabled and not was_enabled:
+                # (Re-)enabling opens a fresh epoch: pending notifications wait
+                # for the (possibly still unset) desk of the new epoch, and
+                # responses to requests issued before the cut stay unsigned.
+                handover_seq += 1
+                conn.execute(
+                    "UPDATE delivery_config SET handover_seq = ? WHERE station_id = ?",
+                    (handover_seq, station_id),
+                )
+                for nrow in conn.execute(
+                    "SELECT seq FROM delivery_notifications WHERE station_id = ?"
+                    " AND status = ?",
+                    (station_id, DELIVERY_PENDING),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE delivery_notifications SET desk_epoch = ?, desk_id = ?,"
+                        " desk_url = ?, assignment_seq = assignment_seq + 1,"
+                        " assigned_us = ?, next_retry_wall_us = NULL"
+                        " WHERE seq = ?",
+                        (handover_seq, new_desk_id, new_desk_url, now_us, nrow["seq"]),
+                    )
+            elif enabled and (new_desk_id, new_desk_url) != (
+                row["desk_id"],
+                row["desk_url"],
+            ):
+                for nrow in conn.execute(
+                    "SELECT seq FROM delivery_notifications WHERE station_id = ?"
+                    " AND status = ?",
+                    (station_id, DELIVERY_PENDING),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE delivery_notifications SET desk_id = ?, desk_url = ?,"
+                        " assignment_seq = assignment_seq + 1, assigned_us = ?,"
+                        " next_retry_wall_us = NULL WHERE seq = ?",
+                        (new_desk_id, new_desk_url, now_us, nrow["seq"]),
+                    )
+            elif not enabled and was_enabled:
+                # Disabling is the reverse of a handover: nothing in flight
+                # from the old epoch may still sign.
+                for nrow in conn.execute(
+                    "SELECT seq FROM delivery_notifications WHERE station_id = ?"
+                    " AND status = ?",
+                    (station_id, DELIVERY_PENDING),
+                ).fetchall():
+                    conn.execute(
+                        "UPDATE delivery_notifications SET assignment_seq = assignment_seq + 1,"
+                        " next_retry_wall_us = NULL WHERE seq = ?",
+                        (nrow["seq"],),
+                    )
+            return self._delivery_config_locked(conn, station_id)
+
+    def handover_delivery(self, station_id: str, desk_id: str, desk_url: str) -> dict[str, Any]:
+        """Hand the station over to a new duty desk.
+
+        Everything still unsigned moves to the incoming desk; everything
+        already signed stays with the desk that signed it.  The handover bumps
+        the station's handover_seq and every pending notification's
+        assignment_seq, so responses to pre-handover requests are discarded --
+        also when the incoming desk happens to be the outgoing URL again.
+        """
+
+        self.get_station(station_id)
+        if not desk_url.startswith(("http://", "https://")):
+            raise ApiError(400, "invalid_desk_url", "desk_url must be an http(s) URL")
+        if not desk_id:
+            raise ApiError(400, "missing_desk_id", "desk_id is required")
+        now_us = to_us(self.now())
+        with self.db.write() as conn:
+            row = self._require_delivery_row_locked(conn, station_id)
+            handover_seq = row["handover_seq"] + 1
+            pending_rows = conn.execute(
+                "SELECT seq FROM delivery_notifications WHERE station_id = ?"
+                " AND status = ?",
+                (station_id, DELIVERY_PENDING),
+            ).fetchall()
+            for nrow in pending_rows:
+                conn.execute(
+                    "UPDATE delivery_notifications SET desk_epoch = ?, desk_id = ?,"
+                    " desk_url = ?, assignment_seq = assignment_seq + 1,"
+                    " assigned_us = ?, next_retry_wall_us = NULL WHERE seq = ?",
+                    (handover_seq, desk_id, desk_url, now_us, nrow["seq"]),
+                )
+            conn.execute(
+                "UPDATE delivery_config SET desk_id = ?, desk_url = ?, handover_seq = ?,"
+                " updated_us = ? WHERE station_id = ?",
+                (desk_id, desk_url, handover_seq, now_us, station_id),
+            )
+            conn.execute(
+                "INSERT INTO delivery_handovers (station_id, handover_seq, from_desk_id,"
+                " from_desk_url, to_desk_id, to_desk_url, created_us, reassigned)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    station_id,
+                    handover_seq,
+                    row["desk_id"],
+                    row["desk_url"],
+                    desk_id,
+                    desk_url,
+                    now_us,
+                    len(pending_rows),
+                ),
+            )
+            return {
+                "station_id": station_id,
+                "handover_seq": handover_seq,
+                "from_desk": {"desk_id": row["desk_id"], "desk_url": row["desk_url"]}
+                if row["desk_id"] or row["desk_url"]
+                else None,
+                "to_desk": {"desk_id": desk_id, "desk_url": desk_url},
+                "pending_reassigned": len(pending_rows),
+                "handed_over_at": iso_utc(from_us(now_us)),
+            }
+
+    def delivery_status(self, station_id: str) -> dict[str, Any]:
+        self.get_station(station_id)
+        with self.db.read() as conn:
+            config = self._delivery_config_locked(conn, station_id)
+            rows = conn.execute(
+                "SELECT * FROM delivery_notifications WHERE station_id = ?"
+                " ORDER BY seq",
+                (station_id,),
+            ).fetchall()
+            handovers = conn.execute(
+                "SELECT * FROM delivery_handovers WHERE station_id = ?"
+                " ORDER BY handover_seq DESC LIMIT 1",
+                (station_id,),
+            ).fetchall()
+        pending = [self._notification_json(r) for r in rows if r["status"] == DELIVERY_PENDING]
+        signed = [self._notification_json(r) for r in rows if r["status"] == DELIVERY_SIGNED]
+        last_handover = None
+        if handovers:
+            h = handovers[0]
+            last_handover = {
+                "handover_seq": h["handover_seq"],
+                "from_desk": {"desk_id": h["from_desk_id"], "desk_url": h["from_desk_url"]}
+                if h["from_desk_id"] or h["from_desk_url"]
+                else None,
+                "to_desk": {"desk_id": h["to_desk_id"], "desk_url": h["to_desk_url"]},
+                "pending_reassigned": h["reassigned"],
+                "at": iso_utc(from_us(h["created_us"])) if h["created_us"] else None,
+            }
+        return {
+            **config,
+            "pending_count": len(pending),
+            "signed_count": len(signed),
+            "pending": pending,
+            "signed": signed,
+            "last_handover": last_handover,
+        }
+
+    def list_delivery_notifications(
+        self, station_id: str, status: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        self.get_station(station_id)
+        if status not in (None, DELIVERY_PENDING, DELIVERY_SIGNED):
+            raise ApiError(400, "invalid_status", "status must be 'pending' or 'signed'")
+        sql = "SELECT * FROM delivery_notifications WHERE station_id = ?"
+        args: list[Any] = [station_id]
+        if status is not None:
+            sql += " AND status = ?"
+            args.append(status)
+        sql += " ORDER BY seq"
+        with self.db.read() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        return [self._notification_json(r) for r in rows]
+
+    def delivery_assignments(self) -> list[dict[str, Any]]:
+        """One entry per station desk that has work to deliver.
+
+        The outbox worker does not pick the list itself; it is computed here
+        with the same predicates the delivery transaction re-validates, so a
+        stale view can only cause a harmless no-op.
+        """
+
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT c.station_id, c.desk_id, c.desk_url, c.handover_seq,"
+                " MIN(n.seq) AS head_seq"
+                " FROM delivery_config c JOIN delivery_notifications n"
+                "   ON n.station_id = c.station_id"
+                " WHERE c.enabled_us IS NOT NULL AND n.status = ?"
+                "   AND c.desk_url IS NOT NULL"
+                "   AND n.desk_epoch = c.handover_seq"
+                " GROUP BY c.station_id, c.desk_id, c.desk_url, c.handover_seq",
+                (DELIVERY_PENDING,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def next_delivery(
+        self, station_id: str, *, ignore_backoff: bool = False
+    ) -> Optional[dict[str, Any]]:
+        """The oldest unsigned notification for a station, if it may be sent.
+
+        Sending is serial per station: only the head (lowest seq) unsigned
+        notification is ever offered.  A station with no configured desk keeps
+        its notifications pending and simply has nothing to send.
+        """
+
+        with self.db.read() as conn:
+            config = conn.execute(
+                "SELECT * FROM delivery_config WHERE station_id = ?", (station_id,)
+            ).fetchone()
+            if config is None or config["enabled_us"] is None or not config["desk_url"]:
+                return None
+            row = conn.execute(
+                "SELECT * FROM delivery_notifications WHERE station_id = ? AND status = ?"
+                " ORDER BY seq LIMIT 1",
+                (station_id, DELIVERY_PENDING),
+            ).fetchone()
+            if row is None or row["desk_epoch"] != config["handover_seq"]:
+                return None
+            if not ignore_backoff and row["next_retry_wall_us"] is not None:
+                wall_now = int(datetime.now(UTC).timestamp() * 1_000_000)
+                if wall_now < row["next_retry_wall_us"]:
+                    return None
+        return {
+            "notification_id": row["notification_id"],
+            "station_id": row["station_id"],
+            "desk_id": config["desk_id"],
+            "desk_url": config["desk_url"],
+            "desk_epoch": config["handover_seq"],
+            "assignment_seq": row["assignment_seq"],
+            "attempt_no": row["attempts"] + 1,
+            "payload": json.loads(row["payload_json"]),
+        }
+
+    def delivery_attempt_result(
+        self, notification_id: str, outcome: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Apply the result of one HTTP delivery attempt.
+
+        ``outcome`` comes from the transport (``delivery.py``) and names the
+        assignment the request was issued under.  Only a 2xx reply echoing the
+        exact notification id -- under the *same* current assignment -- signs
+        the notification.  Anything else (timeout, non-2xx, wrong or missing
+        id, or a reply issued under an older assignment) leaves it pending and
+        the outbox keeps retrying the same notification id.
+        """
+
+        now_us = to_us(self.now())
+        wall_now = int(datetime.now(UTC).timestamp() * 1_000_000)
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM delivery_notifications WHERE notification_id = ?",
+                (notification_id,),
+            ).fetchone()
+            if row is None:
+                raise ApiError(
+                    404, "unknown_notification", f"notification {notification_id!r} not found"
+                )
+            if row["status"] == DELIVERY_SIGNED:
+                return {
+                    "notification_id": notification_id,
+                    "status": DELIVERY_SIGNED,
+                    "already_signed": True,
+                    "signed_by": {
+                        "desk_id": row["signed_desk_id"],
+                        "desk_url": row["signed_desk_url"],
+                    },
+                    "signed_epoch": row["signed_epoch"],
+                }
+
+            config = conn.execute(
+                "SELECT * FROM delivery_config WHERE station_id = ?",
+                (row["station_id"],),
+            ).fetchone()
+            # Only the station's oldest unsigned notification may ever sign:
+            # delivery is strictly in adoption order.  A reply that somehow
+            # names a later notification is ignored until the head is signed.
+            is_head = (
+                conn.execute(
+                    "SELECT seq FROM delivery_notifications WHERE station_id = ?"
+                    " AND status = ? ORDER BY seq LIMIT 1",
+                    (row["station_id"], DELIVERY_PENDING),
+                ).fetchone()["seq"]
+                == row["seq"]
+            )
+            # May this reply sign anything at all?  It must have been issued for
+            # this very notification under the very assignment that is current
+            # now; handovers and desk changes move the notification's own
+            # snapshot, so a reply issued before them no longer matches.
+            try:
+                same_assignment = (
+                    is_head
+                    and int(outcome.get("desk_epoch", -1)) == row["desk_epoch"]
+                    and int(outcome.get("assignment_seq", -1)) == row["assignment_seq"]
+                    and outcome.get("desk_id") == row["desk_id"]
+                    and outcome.get("desk_url") == row["desk_url"]
+                    and config is not None
+                    and config["handover_seq"] == row["desk_epoch"]
+                    and config["enabled_us"] is not None
+                )
+            except (TypeError, ValueError):
+                same_assignment = False
+            success = bool(outcome.get("ok")) and outcome.get("echoed_id") == notification_id
+            attempts = row["attempts"] + 1
+
+            if success and same_assignment:
+                signed_at = int(outcome.get("received_wall_us") or wall_now)
+                conn.execute(
+                    "UPDATE delivery_notifications SET status = ?, signed_us = ?,"
+                    " signed_epoch = ?, signed_desk_id = ?, signed_desk_url = ?,"
+                    " attempts = ?, last_attempt_us = ?, last_attempt_wall_us = ?,"
+                    " last_error = NULL, next_retry_wall_us = NULL"
+                    " WHERE seq = ?",
+                    (
+                        DELIVERY_SIGNED,
+                        now_us,
+                        row["desk_epoch"],
+                        row["desk_id"],
+                        row["desk_url"],
+                        attempts,
+                        now_us,
+                        signed_at,
+                        row["seq"],
+                    ),
+                )
+                return {
+                    "notification_id": notification_id,
+                    "status": DELIVERY_SIGNED,
+                    "already_signed": False,
+                    "signed_by": {"desk_id": row["desk_id"], "desk_url": row["desk_url"]},
+                    "signed_epoch": row["desk_epoch"],
+                }
+
+            if same_assignment:
+                if outcome.get("error"):
+                    error = outcome["error"]
+                elif outcome.get("ok"):
+                    error = "desk echoed a wrong or missing notification id"
+                else:
+                    error = "desk did not acknowledge this notification id"
+            elif not is_head:
+                error = "ignored reply for a notification that is not next in line"
+            else:
+                error = (
+                    "ignored reply issued under a stale assignment"
+                    f" (epoch {outcome.get('desk_epoch')},"
+                    f" assignment {outcome.get('assignment_seq')})"
+                )
+            backoff = self._delivery_backoff_us(attempts)
+            conn.execute(
+                "UPDATE delivery_notifications SET attempts = ?, last_attempt_us = ?,"
+                " last_attempt_wall_us = ?, last_error = ?, next_retry_wall_us = ?"
+                " WHERE seq = ?",
+                (attempts, now_us, wall_now, error, wall_now + backoff, row["seq"]),
+            )
+            return {
+                "notification_id": notification_id,
+                "status": DELIVERY_PENDING,
+                "already_signed": False,
+                "retry_in_seconds": round(backoff / 1_000_000, 3),
+                "error": error,
+                "stale_assignment": not same_assignment,
+                "out_of_order": not is_head,
+            }
+
+    @staticmethod
+    def _delivery_backoff_us(attempts: int) -> int:
+        # Real time, not the simulated clock: retry pacing must make progress
+        # against a live desk even when the demo clock is frozen.
+        seconds = min(0.25 * (2 ** max(attempts - 1, 0)), 5.0)
+        return int(seconds * 1_000_000)

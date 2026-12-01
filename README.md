@@ -26,6 +26,12 @@ PYTHONPATH=$PWD/_vendor_libs:$PWD python demo/clock_rollback_demo.py
 
 # re-runnable maintenance handover demo (work orders over real HTTP)
 PYTHONPATH=$PWD/_vendor_libs:$PWD python demo/maintenance_handover_demo.py
+
+# re-runnable duty-desk delivery / handover demo (two local HTTP desks)
+PYTHONPATH=$PWD/_vendor_libs:$PWD python demo/delivery_handover_demo.py
+
+# a simulated duty desk on its own (answers notifications with {"ack": id})
+PYTHONPATH=$PWD/_vendor_libs:$PWD python -m scheduler.desk --port 9100
 ```
 
 `./_vendor_libs` holds the exact wheels this repo was built against, extracted
@@ -222,6 +228,107 @@ All of this is serialized in SQLite, so simultaneous starts cannot split a
 group, a claim racing an order submission is either fully before or fully
 after the hold, and restarting the service resumes the same order state.
 
+## Report delivery to duty desks
+
+Observation stations are unmanned between shifts.  When one shift hands over,
+the incoming duty desk must receive **every device report that the station has
+not yet acknowledged** in the ledger.  This service delivers those reports over
+HTTP and tracks who signed what.
+
+### Enabling and configuring
+
+Delivery is opt-in per station:
+
+`POST /api/stations/{s}/delivery` with
+`{enabled?, desk_id?, desk_url?}` (`PUT` is accepted too).  Omitting `enabled`
+enables delivery when a `desk_url` is given.  The *cut-in point* is the moment
+delivery is first enabled: from then on, every newly **accepted** report enters
+the delivery outbox; anything already in the ledger stays there only and is
+never back-filled (replaying an old accepted report later does not deliver it
+either).  `enabled: false` turns delivery off; pending notifications stay in the
+ledger until it is enabled again.
+
+`GET /api/stations/{s}/delivery` returns the configuration plus the station's
+`pending` and `signed` notifications, `handover_seq` and the last handover.
+`GET /api/stations/{s}/delivery/notifications?status=pending|signed` lists just
+the notifications.
+
+### What gets delivered
+
+Exactly two report categories, enqueued once per acceptance, in the *same*
+SQLite transaction that accepts the report:
+
+* `routine_self_check` — a routine self-check report (`/tasks/{id}/reports`);
+* `maintenance_trial` — an accepted maintenance trial report
+  (`/work-orders/{id}/reports`).
+
+The two categories live in separate namespaces: a routine report and a trial
+report may share a `report_id` and both are delivered separately.  A re-sent
+accepted report replays and never enqueues a second notification; an
+unaccepted report enqueues nothing.  Because the row is written with the
+acceptance, a report in the ledger is always resumed for delivery after a
+restart.
+
+Every notification carries a stable `notification_id`, the category, station,
+`report_id`, the adopted report content and its subject:
+
+* routine: `check_id`, `task_id`, `occurrence_no`, `local_date`, `attempt_no`;
+* trial: `work_order_id`, `round_id`, `round_no`, `outcome`.
+
+`adopted_at` is the acceptance time from the service's clock.
+
+### Delivery rules
+
+* Strict per-station adoption order (`seq`): the oldest unsigned notification
+  is the only one in flight.  The next one starts only after the previous is
+  signed.
+* A notification is **signed** only by an HTTP 2xx reply whose JSON echoes the
+  exact `notification_id` (`{"ack": "<id>"}`; `{"notification_id": "<id>"}` is
+  also accepted).  Timeouts, connection failures, non-2xx replies and wrong or
+  missing ids leave it **pending**; it is retried with *the same*
+  notification id after an exponential backoff, so the receiver can
+  de-duplicate.  The simulated desk in `scheduler/desk.py` does exactly that.
+* No desk configured (or delivery just enabled without an address): pending
+  notifications wait; delivery resumes as soon as a desk is set.
+* Deliveries run on per-station workers, so a slow or unavailable desk for one
+  station never delays another station's delivery or the scheduling API's
+  routine claiming/reporting.
+
+### Handover
+
+`POST /api/stations/{s}/delivery/handover` with `{desk_id, desk_url}` (delivery
+must be enabled) hands the station to the incoming desk:
+
+* unsigned notifications are re-assigned to it; signed ones stay with the desk
+  that signed them;
+* the station's `handover_seq` (epoch) and each pending notification's
+  `assignment_seq` advance.  A request issued *before* the handover carries the
+  old snapshot, so its reply can never sign for the incoming desk — even if the
+  station is later handed back to the very same URL.  The same guard applies
+  when the desk address is changed via `POST …/delivery`, and to replies that
+  arrive for a notification other than the station's head.
+
+Changing the desk address on a station with pending work re-assigns them as of
+now and bumps their `assignment_seq`; nothing is re-assigned when only the id
+or URL is genuinely unchanged.
+
+Signing, handover and accepting a new report are separate `BEGIN IMMEDIATE`
+transactions, so concurrent actions have a single serial order.  Every possible
+order is explainable: a signature counts only if it was issued under the
+assignment current at the moment it is applied; otherwise it is discarded and
+the notification remains pending for the desk that owns it afterwards.
+
+### Transport
+
+`GET`/`POST`/`PUT` delivery endpoints control the outbox; `POST
+/api/stations/{s}/delivery/notify` wakes it, and `POST
+/api/stations/{s}/delivery/attempt` performs one synchronous delivery attempt
+(handy for demos and for an operator inspecting a desk).  The outbox can also
+be used directly from Python (`scheduler.delivery.DeliveryOutbox`); tests inject
+a fake transport via `create_app(delivery_transport=...)`.  Environment:
+`SCHEDULER_DELIVERY_INTERVAL` (poll seconds, default `0.5`) and
+`SCHEDULER_DELIVERY_TIMEOUT` (per-request seconds, default `3.0`).
+
 ## HTTP API
 
 | Method | Path | Purpose |
@@ -237,6 +344,11 @@ after the hold, and restarting the service resumes the same order state.
 | POST | `/api/stations/{s}/tasks/{id}/reports` | report completion |
 | POST | `/api/stations/{s}/tasks/{id}/releases` | hand a lease back |
 | GET | `/api/stations/{s}/dispatch` | is routine dispatch paused by a work order? |
+| GET/POST/PUT | `/api/stations/{s}/delivery` | delivery config + pending/signed notifications |
+| POST | `/api/stations/{s}/delivery/handover` | hand unsigned notifications to a new desk |
+| GET | `/api/stations/{s}/delivery/notifications?status=` | pending / signed notifications |
+| POST | `/api/stations/{s}/delivery/notify` | wake the outbox |
+| POST | `/api/stations/{s}/delivery/attempt` | attempt one delivery synchronously |
 | POST | `/api/work-orders` | submit a maintenance work order |
 | GET | `/api/work-orders?station_id=` | list work orders |
 | GET | `/api/work-orders/{id}` | order with per-station hand-back state |
@@ -310,6 +422,37 @@ database and walks a three-station group through the whole handover over HTTP:
 
 It deletes its own demo database first, so it is safe to re-run.
 
-If `httpx` cannot find a CA bundle in a minimal container, run either demo with
-`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` (or the system's bundle):
-`httpx` builds an SSL context even for plain `http://127.0.0.1`.
+## Delivery handover demo
+
+`demo/delivery_handover_demo.py` starts a real uvicorn server and two simulated
+duty desks (plain local HTTP servers) on a temporary database:
+
+1. Delivery is enabled for `NORD-1` only; a routine report adopted on `ALP-2`
+   before any configuration is never delivered, and replaying it later still
+   does not deliver it.
+2. `NORD-1` adopts a routine report and a maintenance trial report under the
+   same `report_id`; they become two notifications.  A replay enqueues nothing.
+3. `DESK-A` fails to acknowledge, so notifications stay pending while `ALP-2`
+   keeps claiming and reporting normally.
+4. `DESK-A` signs the first notification; the second request is taken by the
+   desk but its reply is lost (timeout), so the same notification id is retried
+   and the simulated desk de-duplicates it.
+5. The station is handed over while the second notification is unsigned: the
+   signed one stays with `DESK-A`, the unsigned one moves to `DESK-B`.  A
+   request issued to `DESK-A` before the handover is answered afterwards and
+   cannot sign for `DESK-B`.
+6. `DESK-B` signs the outstanding notification — delivery resumes.  The station
+   is then handed back to `DESK-A`; a *new* report is delivered there, and a
+   reply to a request issued before the hand-back (after B and back to A, same
+   URL) is discarded while a fresh request signs normally.
+7. The SQLite table is reopened to show every notification's final status,
+   signing desk and epoch.
+
+It deletes its own demo database first, so it is safe to re-run.  Its HTTP
+client disables TLS verification for the plain-http desks, so it does not need
+a CA bundle in a minimal container.
+
+If `httpx` cannot find a CA bundle in a minimal container, run either of the
+other demos with `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` (or the
+system's bundle): `httpx` builds an SSL context even for plain
+`http://127.0.0.1`.

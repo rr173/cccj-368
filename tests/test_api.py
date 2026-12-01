@@ -363,3 +363,90 @@ def test_work_order_round_listing_endpoint(client):
     missing = client.get("/api/work-orders/WO-R/stations/S2/rounds")
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "station_not_in_order"
+
+
+# ---------------------------------------------------------------------------
+# Report delivery endpoints
+# ---------------------------------------------------------------------------
+def _adopt_due_report(client, report_id="rep-1"):
+    set_clock(client, "2026-11-01T05:30:00Z")
+    claim = client.post(
+        "/api/stations/S1/claims", json={"request_id": f"req-{report_id}"}
+    ).json()["claim"]
+    assert claim is not None
+    response = client.post(
+        f"/api/stations/S1/tasks/{claim['task_id']}/reports",
+        json={
+            "attempt_token": claim["attempt_token"],
+            "report_id": report_id,
+            "result": {"ok": True},
+        },
+    )
+    assert response.status_code == 201, response.text
+    return claim
+
+
+def test_delivery_http_contract(client):
+    station(client)
+    assert client.post("/api/stations/S1/checks", json={"check_id": "TEMP", "name": "T"}).status_code == 201
+    assert rule(client).status_code == 201
+
+    # Nothing to configure before delivery is enabled.
+    assert client.get("/api/stations/S1/delivery").json()["delivery_enabled"] is False
+
+    configured = client.post(
+        "/api/stations/S1/delivery",
+        json={"enabled": True, "desk_id": "DESK-A", "desk_url": "http://desk-a"},
+    )
+    assert configured.status_code == 200
+    assert configured.json()["desk_id"] == "DESK-A"
+
+    # Invalid desk URL and unknown stations are rejected.
+    assert client.post(
+        "/api/stations/S1/delivery", json={"desk_url": "ftp://nope"}
+    ).status_code == 400
+    assert client.post(
+        "/api/stations/NOPE/delivery", json={"enabled": True}
+    ).status_code == 404
+
+    _adopt_due_report(client, "rep-1")
+    notifications = client.get(
+        "/api/stations/S1/delivery/notifications"
+    ).json()["notifications"]
+    assert len(notifications) == 1
+    assert notifications[0]["category"] == "routine_self_check"
+    assert notifications[0]["status"] == "pending"
+    assert notifications[0]["payload"]["station_id"] == "S1"
+
+    # Signed notifications are listed separately; the status filter is strict.
+    assert client.get(
+        "/api/stations/S1/delivery/notifications?status=signed"
+    ).json()["notifications"] == []
+    assert client.get(
+        "/api/stations/S1/delivery/notifications?status=bogus"
+    ).status_code == 422
+
+    # The synchronous attempt runs the real HTTP delivery against the desk.
+    attempt = client.post("/api/stations/S1/delivery/attempt").json()
+    assert attempt["attempted"] is True
+    # http://desk-a is not reachable in this test: the notification stays pending.
+    assert attempt["result"]["status"] == "pending"
+
+    handover = client.post(
+        "/api/stations/S1/delivery/handover",
+        json={"desk_id": "DESK-B", "desk_url": "http://desk-b"},
+    )
+    assert handover.status_code == 200
+    body = handover.json()
+    assert body["pending_reassigned"] == 1
+    assert body["status"]["desk_id"] == "DESK-B"
+    assert body["status"]["pending"][0]["assigned_desk"]["desk_id"] == "DESK-B"
+
+    # Handover needs delivery to be enabled first.
+    client.post("/api/stations", json={"station_id": "S2", "name": "S2", "timezone": "UTC"})
+    missing = client.post(
+        "/api/stations/S2/delivery/handover",
+        json={"desk_id": "DESK-A", "desk_url": "http://a"},
+    )
+    assert missing.status_code == 409
+    assert missing.json()["error"]["code"] == "delivery_not_enabled"

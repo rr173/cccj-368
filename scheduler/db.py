@@ -181,6 +181,72 @@ CREATE TABLE IF NOT EXISTS work_order_reports (
 CREATE INDEX IF NOT EXISTS work_order_reports_lookup
     ON work_order_reports (work_order_id, station_id, round_no);
 
+-- ---------------------------------------------------------------------------
+-- HTTP report delivery to duty desks
+--
+-- Delivery is enabled per station by the duty officer.  From that moment every
+-- *newly accepted* routine self-check report and maintenance trial report is
+-- written to delivery_notifications in the same transaction that accepts it.
+-- Notifications already signed stay with the desk that signed them; pending
+-- ones are re-assigned when the station's desk changes or a handover is made.
+--
+-- desk_epoch is the station's handover_seq at assignment time.  assignment_seq
+-- is bumped on every re-assignment (desk change or handover), so a response to
+-- a request issued under an older assignment can never sign the notification,
+-- even if the desk address is later the same again.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS delivery_config (
+    station_id   TEXT PRIMARY KEY,
+    enabled_us   INTEGER,                 -- NULL = delivery disabled
+    desk_id      TEXT,
+    desk_url     TEXT,
+    handover_seq INTEGER NOT NULL DEFAULT 0,
+    updated_us   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_notifications (
+    seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    notification_id      TEXT NOT NULL UNIQUE,
+    station_id           TEXT NOT NULL,
+    category             TEXT NOT NULL,    -- routine_self_check | maintenance_trial
+    report_id            TEXT NOT NULL,
+    payload_json         TEXT NOT NULL,
+    adopted_us           INTEGER NOT NULL,
+    desk_epoch           INTEGER NOT NULL,
+    desk_id              TEXT,
+    desk_url             TEXT,
+    assignment_seq       INTEGER NOT NULL DEFAULT 1,
+    assigned_us          INTEGER NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'pending',  -- pending | signed
+    signed_us            INTEGER,
+    signed_epoch         INTEGER,
+    signed_desk_id       TEXT,
+    signed_desk_url      TEXT,
+    attempts             INTEGER NOT NULL DEFAULT 0,
+    last_attempt_us      INTEGER,
+    last_attempt_wall_us INTEGER,
+    last_error           TEXT,
+    next_retry_wall_us   INTEGER,
+    UNIQUE (station_id, category, report_id)
+);
+CREATE INDEX IF NOT EXISTS delivery_notifications_order
+    ON delivery_notifications (station_id, status, seq);
+CREATE INDEX IF NOT EXISTS delivery_notifications_epoch
+    ON delivery_notifications (station_id, status, desk_epoch);
+
+CREATE TABLE IF NOT EXISTS delivery_handovers (
+    handover_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station_id      TEXT NOT NULL,
+    handover_seq    INTEGER NOT NULL,
+    from_desk_id    TEXT,
+    from_desk_url   TEXT,
+    to_desk_id      TEXT,
+    to_desk_url     TEXT,
+    created_us      INTEGER NOT NULL,
+    reassigned      INTEGER NOT NULL,
+    UNIQUE (station_id, handover_seq)
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

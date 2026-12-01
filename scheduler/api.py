@@ -24,6 +24,12 @@ POST /api/work-orders/{id}/stations/{s}/rounds  start a trial-run round
 GET  /api/work-orders/{id}/stations/{s}/rounds  list rounds for a station
 POST /api/work-orders/{id}/reports              submit a trial-run result
 GET  /api/work-orders/{id}/reports?station_id=  accepted trial reports
+GET  /api/stations/{s}/delivery                 delivery config + pending/signed
+POST /api/stations/{s}/delivery                 enable/disable, set desk address
+POST /api/stations/{s}/delivery/handover        hand pending reports to a new desk
+GET  /api/stations/{s}/delivery/notifications   pending/signed notifications
+POST /api/stations/{s}/delivery/notify           wake the outbox
+POST /api/stations/{s}/delivery/attempt          try one delivery synchronously
 GET  /api/clock                                 simulated clock
 POST /api/clock                                 set/advance simulated clock (demo)
 """
@@ -31,8 +37,9 @@ POST /api/clock                                 set/advance simulated clock (dem
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
@@ -40,6 +47,7 @@ from pydantic import BaseModel, Field
 
 from .clock import AdjustableClock
 from .db import Database
+from .delivery import DeliveryOutbox
 from .service import ApiError, Scheduler, Settings
 
 
@@ -105,6 +113,17 @@ class ClockIn(BaseModel):
     freeze: bool = True
 
 
+class DeliveryConfigIn(BaseModel):
+    enabled: Optional[bool] = None
+    desk_id: Optional[str] = Field(default=None, max_length=128)
+    desk_url: Optional[str] = Field(default=None, max_length=1000)
+
+
+class DeliveryHandoverIn(BaseModel):
+    desk_id: str = Field(min_length=1, max_length=128)
+    desk_url: str = Field(min_length=1, max_length=1000)
+
+
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
@@ -112,17 +131,38 @@ def create_app(
     db_path: Optional[str] = None,
     lease_seconds: Optional[int] = None,
     clock: Optional[AdjustableClock] = None,
+    delivery_transport: Optional[Callable[[str, dict], dict]] = None,
+    delivery_interval: Optional[float] = None,
+    start_outbox: bool = True,
 ) -> FastAPI:
     db_path = db_path or os.environ.get("SCHEDULER_DB", "scheduler.sqlite3")
     lease_seconds = lease_seconds or int(os.environ.get("SCHEDULER_LEASE_SECONDS", "300"))
     database = Database(db_path)
     adjustable = clock or AdjustableClock(database)
     scheduler = Scheduler(database, Settings(lease_seconds=lease_seconds, clock=adjustable))
+    outbox = DeliveryOutbox(
+        scheduler,
+        transport=delivery_transport,
+        interval=delivery_interval or float(os.environ.get("SCHEDULER_DELIVERY_INTERVAL", "0.5")),
+        timeout=float(os.environ.get("SCHEDULER_DELIVERY_TIMEOUT", "3.0")),
+    )
 
-    app = FastAPI(title="Station Self-Check Scheduler", version="1.0.0")
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if start_outbox:
+            outbox.start()
+        try:
+            yield
+        finally:
+            outbox.stop()
+
+    app = FastAPI(
+        title="Station Self-Check Scheduler", version="1.1.0", lifespan=lifespan
+    )
     app.state.database = database
     app.state.scheduler = scheduler
     app.state.clock = adjustable
+    app.state.outbox = outbox
 
     @app.exception_handler(ApiError)
     async def _api_error(_: Request, exc: ApiError) -> JSONResponse:
@@ -298,6 +338,59 @@ def create_app(
     @app.get("/api/stations/{station_id}/dispatch")
     def station_dispatch(station_id: str) -> dict:
         return scheduler.dispatch_hold(station_id)
+
+    # -- report delivery to duty desks ---------------------------------------
+    @app.get("/api/stations/{station_id}/delivery")
+    def delivery_status(station_id: str) -> dict:
+        return scheduler.delivery_status(station_id)
+
+    @app.put("/api/stations/{station_id}/delivery")
+    @app.post("/api/stations/{station_id}/delivery")
+    def configure_delivery(station_id: str, body: DeliveryConfigIn) -> dict:
+        scheduler.configure_delivery(
+            station_id,
+            enabled=body.enabled,
+            desk_id=body.desk_id,
+            desk_url=body.desk_url,
+        )
+        outbox.wake()
+        return scheduler.delivery_status(station_id)
+
+    @app.post("/api/stations/{station_id}/delivery/handover")
+    def handover_delivery(station_id: str, body: DeliveryHandoverIn) -> dict:
+        result = scheduler.handover_delivery(station_id, body.desk_id, body.desk_url)
+        outbox.wake()
+        return {**result, "status": scheduler.delivery_status(station_id)}
+
+    @app.get("/api/stations/{station_id}/delivery/notifications")
+    def list_delivery_notifications(
+        station_id: str,
+        status: Optional[str] = Query(default=None, pattern="^(pending|signed)$"),
+    ) -> dict:
+        return {
+            "station_id": station_id,
+            "notifications": scheduler.list_delivery_notifications(station_id, status),
+        }
+
+    @app.post("/api/stations/{station_id}/delivery/notify")
+    def nudge_delivery(station_id: str) -> dict:
+        """Wake the outbox so it looks for work immediately."""
+
+        outbox.wake()
+        return {"station_id": station_id, "signaled": True}
+
+    @app.post("/api/stations/{station_id}/delivery/attempt")
+    def try_delivery(station_id: str) -> dict:
+        """Synchronously attempt the station's oldest pending notification."""
+
+        result = outbox.deliver_once(station_id)
+        if result is None:
+            return {
+                "station_id": station_id,
+                "attempted": False,
+                "reason": "no assignable pending notification",
+            }
+        return {"station_id": station_id, "attempted": True, "result": result}
 
     # -- simulated clock (demo / test aid) -----------------------------------
     @app.get("/api/clock")

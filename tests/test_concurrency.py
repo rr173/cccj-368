@@ -287,3 +287,92 @@ def test_concurrent_trial_reports_accept_exactly_one(db_path):
     assert order["status"] == "completed"
     assert len(scheduler.list_trial_reports("WO-1")) == 1
     database.close()
+
+
+def test_sign_handover_and_new_report_race_stays_explainable(db_path):
+    """Signing, handing over and accepting a new report concurrently.
+
+    Each is its own BEGIN IMMEDIATE transaction, so there is a single serial
+    order.  Whatever that order is, the outcome must be one of the histories:
+
+    * sign-then-handover: the notification is signed by the old desk and stays
+      with it; the new report is pending for the incoming desk;
+    * handover-then-sign: the signature (issued under the old assignment) is
+      discarded, so both notifications are pending for the incoming desk.
+
+    In both cases every pending notification ends up assigned to the incoming
+    desk and no signature is ever attributed to the wrong desk.
+    """
+
+    database = Database(db_path)
+    clock = lambda: datetime(2026, 11, 1, 5, 30, tzinfo=UTC)  # noqa: E731
+    scheduler = Scheduler(database, Settings(lease_seconds=600, clock=clock))
+    scheduler.add_station("S1", "S1", "America/New_York")
+    for check in ("C1", "C2"):
+        scheduler.add_check("S1", check, check)
+        scheduler.submit_rule("S1", check, [7], 1, 30, 600, date(2026, 11, 1))
+    scheduler.configure_delivery("S1", enabled=True, desk_id="DESK-A", desk_url="http://a")
+
+    first = scheduler.claim("S1", "req-1")["claim"]
+    scheduler.report("S1", first["task_id"], first["attempt_token"], "rep-1", {"ok": True})
+    assignment = scheduler.next_delivery("S1", ignore_backoff=True)
+
+    barrier = threading.Barrier(3)
+    results: dict = {}
+    lock = threading.Lock()
+
+    def signer() -> None:
+        local = Scheduler(Database(db_path), Settings(lease_seconds=600, clock=clock))
+        barrier.wait()
+        outcome = local.delivery_attempt_result(
+            assignment["notification_id"],
+            {
+                "desk_epoch": assignment["desk_epoch"],
+                "assignment_seq": assignment["assignment_seq"],
+                "desk_id": assignment["desk_id"],
+                "desk_url": assignment["desk_url"],
+                "ok": True,
+                "echoed_id": assignment["notification_id"],
+            },
+        )
+        with lock:
+            results["sign"] = outcome
+
+    def hander() -> None:
+        local = Scheduler(Database(db_path), Settings(lease_seconds=600, clock=clock))
+        barrier.wait()
+        outcome = local.handover_delivery("S1", "DESK-B", "http://b")
+        with lock:
+            results["handover"] = outcome
+
+    def reporter() -> None:
+        local = Scheduler(Database(db_path), Settings(lease_seconds=600, clock=clock))
+        barrier.wait()
+        second = local.claim("S1", "req-2")["claim"]
+        if second is not None:
+            local.report(
+                "S1", second["task_id"], second["attempt_token"], "rep-2", {"ok": True}
+            )
+        with lock:
+            results["report"] = second
+
+    threads = [threading.Thread(target=signer), threading.Thread(target=hander),
+               threading.Thread(target=reporter)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    signed = scheduler.list_delivery_notifications("S1", "signed")
+    pending = scheduler.list_delivery_notifications("S1", "pending")
+    # A signature is only ever attributed to the desk that was assigned when it
+    # was issued.  DESK-A signed before the handover, or it was discarded.
+    assert all(n["assigned_desk"]["desk_id"] == "DESK-A" for n in signed)
+    assert {n["report_id"] for n in pending} | {n["report_id"] for n in signed} == {
+        "rep-1", *({"rep-2"} if results["report"] else set())
+    }
+    # Whoever they are, unsigned work now belongs to the incoming desk.
+    for notification in pending:
+        assert notification["assigned_desk"]["desk_id"] == "DESK-B"
+    assert scheduler.delivery_status("S1")["desk_id"] == "DESK-B"
+    database.close()
